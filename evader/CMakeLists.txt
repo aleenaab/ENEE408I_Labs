@@ -17,6 +17,7 @@ add_message_files(
   BallDetection.msg
   BallTrack.msg
   BallTrackArray.msg
+  EvadeStatus.msg
 )
 
 generate_messages(
@@ -35,9 +36,11 @@ catkin_install_python(
     scripts/ball_detector.py
     scripts/lidar_detector.py
     scripts/ball_tracker.py
+    scripts/evader_brain.py
     tools/hsv_tuner.py
     tools/measure_dynamics.py
     tools/range_check.py
+    tools/sim_dodge.py
   DESTINATION ${CATKIN_PACKAGE_BIN_DESTINATION}
 )
 

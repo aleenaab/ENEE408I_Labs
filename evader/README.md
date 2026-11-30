@@ -1,7 +1,7 @@
 # evader: ENEE408I Group 5 evading robot (ROS 1 Noetic)
 
 The catkin package for the TurtleBot3 Burger that sees an incoming ball, dodges it, and returns home.
-The design is in `../../Evader_System_Outline.md`. **So far this covers milestones M0 to M3: package setup, the camera and LiDAR ball detectors, the tracker that fuses them, and the calibration and measurement tools.** The threat assessment, escape planner and state machine (`evader_brain`) come next.
+The design is in `../../Evader_System_Outline.md`. **This covers milestones M0 to M5: the camera and LiDAR ball detectors, the tracker that fuses them, and the decision layer (`evader_brain`).** The decision layer covers threat assessment, the escape planner, the motion controller, the return home and LiDAR re-alignment. The calibration, measurement and simulation tools are here too. The shield hardware and its servo node (M6) come next; the brain already publishes when to deploy it.
 
 ## What's here
 
@@ -16,13 +16,23 @@ The design is in `../../Evader_System_Outline.md`. **So far this covers mileston
 | `src/evader/geometry.py` | Transform helpers, no ROS |
 | `msg/BallDetection.msg` | One ball measurement with covariance, from either sensor |
 | `msg/BallTrack.msg`, `msg/BallTrackArray.msg` | Tracked ball: position, velocity, 4×4 covariance, `confirmed`, `moving` |
+| `scripts/evader_brain.py` | The decision layer → `/cmd_vel`, `/evade/status`, `/evade/shield_cmd`. **Starts disarmed (dry run)** |
+| `src/evader/brain.py` | State machine: INIT, IDLE/TRACKING, DODGING/DEFENDING, HOLDING, RETURNING, ALIGNING, FAULT, DISABLED |
+| `src/evader/threat.py` | Will a ball come too close, and when? |
+| `src/evader/planner.py` | Picks the dodge: simulates ~25 candidate moves against the predicted ball and the LiDAR obstacles |
+| `src/evader/motion.py` | Robot dynamics model and the closed-loop controller (the same code is used for planning and driving) |
+| `src/evader/icp.py` | Scan matching against the home scan, to undo odometry drift |
+| `src/evader/sim.py` | Closed-loop simulator: room, ball, sensors and robot around the real tracker and brain |
+| `msg/EvadeStatus.msg` | What the brain is thinking: state, threat, plan, clearances, home |
 | `launch/perception.launch` | Camera, both detectors, tracker, camera-mount TF. **The robot does not move** |
+| `launch/evader.launch` | Everything: perception + `evader_brain` |
 | `config/evader.yaml` | Every threshold, loaded into `/evade/...` |
 | `config/camera_intrinsics.yaml` | **Placeholder.** Replace it with your calibration |
 | `tools/hsv_tuner.py` | Trackbar HSV tuner (no ROS; runs on a laptop) |
 | `tools/range_check.py` | Ball at taped distances → range error and `radius_bias_px` |
 | `tools/measure_dynamics.py` | ROS 1 replacement for `test_move.py`. Logs `/odom` and reports top speed, turn rate, delay, acceleration, braking and dodge time |
-| `test/test_vision.py`, `test_lidar.py`, `test_tracker.py` | 41 unit tests on synthetic images, ray-cast scans and simulated rolls |
+| `tools/sim_dodge.py` | Simulated dodge success rate vs ball speed (no ROS). Use it to compare settings before trying them on the robot |
+| `test/test_*.py` | 71 tests: synthetic images, ray-cast scans, simulated rolls, planner cases, closed-loop dodges |
 
 ### How the detector estimates range (there's no depth camera)
 
@@ -52,6 +62,32 @@ In simulation with up to 3% range noise, it finds the ball 95–100% of the time
 - **Late measurements:** LiDAR detections arrive after newer camera frames have already been used. Each track keeps the last second of measurements and replays them in capture-time order. This gives exactly the same result as if everything had arrived on time (there's a test for it).
 - `moving` is true only when the speed is above 0.15 m/s *and* clearly above its own uncertainty, so a static red object never counts.
 - Simulated accuracy with pessimistic 3–5% camera noise: velocity error about 0.1 m/s RMS and confirmation within 0.15 s. The covariance stays conservative: it overstates the error rather than understating it, which is the safe side for threat decisions.
+
+### How the brain decides
+
+1. **Threat:** for every moving track it predicts the ball's path 5 s ahead and checks whether the ball comes within *robot radius + ball radius + 5 cm*. That radius is widened by 2σ of the *sideways* uncertainty of the prediction, up to 15 cm more. Sideways uncertainty decides whether the ball misses; along-track uncertainty only changes when it arrives. A threat seen in 2 consecutive cycles (0.1 s) triggers a dodge.
+2. **Plan:** it simulates about 25 moves with the measured robot dynamics and the same controller that will drive them. The moves are straight forward/back by 0.25–0.65 m, turn 45° or 90° then drive, arcs, or just stopping. Each is checked every 50 ms against the ball's predicted position at that same moment and against the current LiDAR points. The end point must stay within 1 m of home. After the move ends, the robot is assumed to stay put while the ball is followed for 8 s, so backing straight away from a ball isn't mistaken for safe.
+3. **Commit:** at the start the ball's direction is only known to a few degrees, which means about ±0.3 m at the robot. The robot is slow (0.19 m/s, about 1 rad/s), so reversing costs more than it gains. Once a dodge has a direction, the brain keeps going that way. It only reverses if it has moved less than 8 cm, every same-way move is predicted to make contact, and the alternative is fully safe. In simulation this mattered more than anything else.
+4. **Defend:** if no move keeps the safety margins, the ball's speed estimate is confident, and contact is still predicted, it goes to DEFENDING. It publishes `/evade/shield_cmd true` and still makes its best escape.
+5. **Hold and return:** it waits at the safe spot for at least 1 s, until no ball's path crosses the way home and the LiDAR shows the way clear. Then it drives back (in reverse if home is behind it) and turns to the home heading.
+6. **Re-align:** at home it matches the current LiDAR scan against the one taken at startup. If it's more than 3 cm or 3° off, it corrects its idea of home and moves there. After about 10 cm of accumulated corrections it asks the LiDAR detector to relearn its background.
+7. **Safety, always on:** forward/back motion stops if anything is within 5 cm of the robot in the travel direction. Stale odometry, scans or tracks put it in FAULT with zero velocity. If the brain crashes, it sends a stop. Ctrl+C sends a stop. When disarmed it never publishes `/cmd_vel`.
+
+### Simulation results (`tools/sim_dodge.py`)
+
+The real tracker and brain run against simulated sensors. Balls are rolled at the robot from 2.6–3.2 m, aimed within ±5 cm, using the Week 9 robot speeds. Figures are pooled over 3 sets of 30 trials:
+
+| Ball speed | 0.5 | 0.7 | 0.9 | 1.1 | 1.3 | 1.6 | 2.0 m/s |
+|---|---|---|---|---|---|---|---|
+| From the camera side (±25°) | 100% | 100% | 99% | 100% | 100% | 64% | 8% |
+| Shield deployed | 0% | 6% | 28% | 68% | 88% | 99% | 100% |
+| From any direction | 100% | | 82% | | 40% | | |
+
+- The robot comes home to within about 2 cm every time.
+- A static ball never triggered a dodge, and a ball passing 0.9 m wide was ignored.
+- Balls from straight ahead or behind are much harder. Only the 5 Hz LiDAR sees them, and a forward/back dodge doesn't get out of their path, so the robot has to turn at ~1 rad/s. This is why the outline recommends the sideways stance with the camera facing the ball's lane.
+
+The simulated sensors are idealised: no lighting problems, missed detections or wheel slip. **Real success rates will be lower.** Use the tool to compare settings, not to promise numbers.
 
 ## Install on the Pi (one time)
 
@@ -122,9 +158,36 @@ Compare the speed with a phone video of the ball crossing two tape lines 1 m apa
 rosrun evader measure_dynamics.py                                 # all tests (~2 min)
 rosrun evader measure_dynamics.py _tests:=dodge _dodge_repeats:=5 # just the 0.25 m dodge
 ```
-It prints a table and saves `~/evader_logs/dynamics_*.yaml`. Commit that file, because the escape planner will read `v_max`, `w_max`, `linear_delay`, `linear_accel` and `dodge_time` from it. The 100% angular test also answers the open question of whether the 6.3 s full rotation was measured at the maximum command.
+It prints a table and saves `~/evader_logs/dynamics_*.yaml`. Commit that file, then pass it to the brain with `dynamics_file:=...` (step 9) or copy the numbers into the `robot:` section of `evader.yaml`. The 100% angular test also answers the open question of whether the 6.3 s full rotation was measured at the maximum command. Re-run `python3 tools/sim_dodge.py --dynamics <that file>` afterwards to see what the real numbers mean for dodge rates.
 
-## Topics (so far)
+**9. Dry run.** Start everything. The robot starts **disarmed**: it detects, tracks and plans, but never drives.
+```bash
+roslaunch evader evader.launch bringup:=true dynamics_file:=~/evader_logs/dynamics_XXXX.yaml
+rostopic echo /evade/status          # on the laptop
+```
+Keep the area clear and the robot still for the first ~2 s while it learns the LiDAR background and captures home. Roll balls at it. The log should say `[dry run] would dodge: back_0.35 ...`, and in rviz MarkerArray `/evade/plan_markers` shows the planned path and safe spot. Also check that a ball rolled well past the robot, or a red object sitting still, does **not** produce a plan. On the Pi, watch for `control step took ... ms` warnings. The design budget is 50 ms per step.
+
+**10. Armed.** Clear about 1 m around the robot, keep a hand near the keyboard, and arm it:
+```bash
+rostopic pub -1 /evade/enable std_msgs/Bool true      # disarm: ... false   (Ctrl+C on the launch also stops it)
+```
+Start with slow rolls (0.3–0.5 m/s) from the camera side and increase the speed. Each cycle should go `DODGING → HOLDING → RETURNING → ALIGNING → IDLE` and end within a few cm of the start. Record trials with `rosbag record /evade/status /evade/tracks /odom /scan` for the report's success-rate-vs-speed plot (milestone M7).
+
+### Tuning the brain
+
+| Symptom | Try |
+|---|---|
+| Dodges balls that would clearly miss | Lower `threat/margin` or `threat/max_inflation` |
+| Reacts too late | Lower `brain/trigger_count` to 1. Check the camera fps and the tracker confirmation time |
+| Hesitates or switches direction | Raise `brain/commit_tolerance`. Lower `brain/reverse_window` |
+| Bumps furniture while dodging | Raise `planner/obstacle_margin` |
+| Wanders too far | Lower `planner/leash` or remove the 0.65 entry from `planner/drive_distances` |
+| Never comes home (`waiting: ...` in the log) | The way home looks blocked: check `/evade/plan_markers` and the LiDAR. Lower `brain/clear_margin` |
+| Home drifts over many cycles | Make sure `brain/icp_enabled` is true and there are walls within ~3 m for the scan matching |
+
+Always re-run `python3 tools/sim_dodge.py --set group.key=value` with a change before trying it on the robot.
+
+## Topics
 
 | Topic | Type | Notes |
 |---|---|---|
@@ -136,7 +199,13 @@ It prints a table and saves `~/evader_logs/dynamics_*.yaml`. Commit that file, b
 | `/evade/lidar_background` | nav_msgs/OccupancyGrid | Latched; the learned static room |
 | `/evade/lidar_markers`, `/evade/track_markers` | visualization_msgs/MarkerArray | Only while subscribed |
 | `/evade/reset_background` | std_msgs/Empty | Publish to relearn the room |
-| `/evade/tracks` | evader/BallTrackArray | Confirmed tracks in `odom`, predicted to "now", at 30 Hz. **This is what the brain will consume** |
+| `/evade/tracks` | evader/BallTrackArray | Confirmed tracks in `odom`, predicted to "now", at 30 Hz. The brain's input |
+| `/evade/enable` | std_msgs/Bool | Arm (`true`) or disarm (`false`) the brain |
+| `/cmd_vel` | geometry_msgs/Twist | From the brain at 20 Hz, **only while armed** |
+| `/evade/status` | evader/EvadeStatus | Every cycle: state, threat, plan, clearances, home, command |
+| `/evade/state` | std_msgs/String | Latched, on change |
+| `/evade/shield_cmd` | std_msgs/Bool | Latched: deploy (`true`) or retract the deflector. For the M6 servo node |
+| `/evade/plan_markers` | visualization_msgs/MarkerArray | Planned path, safe spot, home, state text (only while subscribed) |
 
 ## Tests (laptop, no ROS needed)
 
@@ -145,4 +214,7 @@ pip install numpy opencv-python pyyaml
 python3 evader/test/test_vision.py
 python3 evader/test/test_lidar.py
 python3 evader/test/test_tracker.py
+python3 evader/test/test_planning.py
+python3 evader/test/test_brain.py          # closed-loop dodges in the simulator, ~5 s
+python3 evader/tools/sim_dodge.py --trials 10   # success-rate table, ~1 min
 ```

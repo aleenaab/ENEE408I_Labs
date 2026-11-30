@@ -1,0 +1,43 @@
+<?xml version="1.0"?>
+<!--
+  The whole evading robot: perception (camera, LiDAR, tracker) + evader_brain.
+  Run ON THE PI:
+      roslaunch evader evader.launch bringup:=true
+
+  The robot starts DISARMED (dry run): it detects, tracks, plans and logs what it WOULD do,
+  but never publishes /cmd_vel. Watch /evade/status, then arm it from the laptop:
+      rostopic pub -1 /evade/enable std_msgs/Bool true
+  and disarm with ... false. Ctrl+C always stops the robot.
+
+  Keep the area clear and the robot still for the first ~2 s: that is when it learns the
+  LiDAR background and captures its home pose.
+-->
+<launch>
+  <arg name="bringup" default="false" doc="also start turtlebot3_robot.launch (motors, LiDAR)"/>
+  <arg name="start_enabled" default="false" doc="true = drive immediately (only for tested setups)"/>
+  <arg name="dynamics_file" default="" doc="dynamics_*.yaml from measure_dynamics.py (overrides robot: params)"/>
+  <arg name="web_video" default="false"/>
+  <arg name="device" default="0"/>
+  <arg name="mount_x" default="0.00"/>
+  <arg name="mount_y" default="0.05"/>
+  <arg name="mount_z" default="0.20"/>
+  <arg name="mount_yaw" default="1.5708"/>
+  <arg name="mount_pitch" default="0.10"/>
+
+  <include file="$(find evader)/launch/perception.launch">
+    <arg name="bringup" value="$(arg bringup)"/>
+    <arg name="web_video" value="$(arg web_video)"/>
+    <arg name="device" value="$(arg device)"/>
+    <arg name="mount_x" value="$(arg mount_x)"/>
+    <arg name="mount_y" value="$(arg mount_y)"/>
+    <arg name="mount_z" value="$(arg mount_z)"/>
+    <arg name="mount_yaw" value="$(arg mount_yaw)"/>
+    <arg name="mount_pitch" value="$(arg mount_pitch)"/>
+  </include>
+
+  <node pkg="evader" type="evader_brain.py" name="evader_brain" output="screen">
+    <param name="start_enabled" value="$(arg start_enabled)"/>
+    <param name="dynamics_file" value="$(arg dynamics_file)"/>
+    <param name="rate" value="20.0"/>
+  </node>
+</launch>

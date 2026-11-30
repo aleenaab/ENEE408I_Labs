@@ -42,7 +42,9 @@ class TrackerParams:
     max_tracks: int = 8
     merge_distance: float = 0.15      # m, duplicate tracks closer than this are merged
     moving_speed: float = 0.15        # m/s, a track is "moving" above this speed ...
-    moving_sigmas: float = 2.0        # ... and when the speed is this many sigmas above zero
+    moving_sigmas: float = 1.5        # ... and when the speed is this many sigmas above zero
+                                      # (sim: 1.5 lets LiDAR-only balls trigger in time with no false alarms
+                                      #  from static balls; 1.0 caused false alarms)
 
     @classmethod
     def from_dict(cls, values):
