@@ -1,0 +1,82 @@
+# Evading robot parameters. The launch files load this file into the /evade namespace,
+# so ball.diameter becomes /evade/ball/diameter, etc.
+# Values marked MEASURE are placeholders until the team measures them.
+
+ball:
+  diameter: 0.22            # m. MEASURE the real ball. Must be >= ~0.20 m or the LiDAR (scan plane ~0.18 m) can't see it.
+  on_floor: true            # true for rolled balls: enables floor-contact ranging in the camera detector.
+
+camera_detector:
+  # HSV thresholds, one row per band: [h_lo, s_lo, v_lo, h_hi, s_hi, v_hi].
+  # OpenCV hue is 0-179 and red wraps around 0, so it needs two bands.
+  # Re-tune in the real room with tools/hsv_tuner.py.
+  hsv_ranges:
+    - [0, 100, 70, 10, 255, 255]
+    - [170, 100, 70, 179, 255, 255]
+  blur_ksize: 5             # Gaussian blur before HSV (odd, 0 = off)
+  morph_ksize: 5            # open/close kernel (odd, 0 = off)
+  min_area_px: 30           # ignore blobs smaller than this (at 320x240 a 0.22 m ball at 4 m is ~170 px)
+  min_fill_ratio: 0.45      # contour area / enclosing-circle area (circle ~0.9, thin stick ~0.1)
+  min_circularity: 0.40     # 4*pi*A/P^2 (circle = 1)
+  roi_top_fraction: 0.0     # ignore this fraction of the image from the top (e.g. 0.3 if the ball is always on the floor)
+
+  # Range model. CALIBRATE radius_bias_px with tools/range_check.py (ball at known distances).
+  radius_bias_px: 1.0       # px the mask edge adds to the apparent radius; subtracted before ranging
+
+  # Noise model used for the published covariance
+  pixel_sigma: 1.0          # px, centre/edge localisation noise
+  radius_rel_sigma: 0.03    # extra relative noise on the apparent radius (motion blur, mask edges)
+  bearing_sigma_deg: 0.5    # extra bearing noise (extrinsic calibration error)
+  tilt_sigma_deg: 0.5       # camera pitch calibration error, used for floor-contact ranging
+  max_range: 5.0            # m, discard detections farther than this
+
+  fallback_hfov_deg: 60.0   # used only if no /camera/camera_info arrives (uncalibrated camera)
+  debug_rate: 5.0           # Hz for /evade/debug_image (only when someone is subscribed)
+
+lidar_detector:
+  # Background = everything the LiDAR saw while the robot was still at startup (in the odom frame).
+  # Keep the area clear of moving things for the first ~2 s, or publish to /evade/reset_background.
+  reference_scans: 10       # scans that build the background (~2 s at 5 Hz)
+  grid_resolution: 0.05     # m per background cell
+  grid_size: 12.0           # m, side of the background grid centred on the start pose
+  background_dilate: 1      # cells of padding around background hits
+  learn_scans: 25           # something still for this many scans (~5 s) becomes background; 0 = never
+  min_range: 0.15           # m
+  max_range: 3.5            # m (LDS-01 limit; raise for an LDS-02)
+  max_gap: 0.10             # m between neighbouring beams of one object ...
+  gap_sigmas: 3.0           # ... plus this many range-noise sigmas
+  depth_sigmas: 2.0         # depth-spread allowance in range-noise sigmas
+  max_index_gap: 2          # missing beams allowed inside one object
+  min_points: 2
+  max_points: 40
+  span_slack_beams: 2.5     # cluster may be this many beams wider than the ball's true angular size
+  min_span_fraction: 0.4    # ... and must cover at least this fraction of it
+  depth_slack: 0.05         # m of depth spread allowed beyond the ball radius
+  range_sigma_base: 0.015   # m   } measurement noise model
+  range_sigma_rel: 0.02     #     } (LDS-01 spec: +-5% at 0.5-3.5 m)
+  bearing_sigma_deg: 0.6    #     }
+  beam_timing: end          # when the driver stamps a scan: end (LDS-01 driver), start, time_increment, none
+  scan_period: 0.2          # s per rotation (5 Hz)
+  scan_time_offset: 0.0     # s, extra correction if LiDAR tracks lag/lead camera tracks
+  odom_frame: odom
+
+tracker:
+  accel_noise: 0.2          # m^2/s^3. Lower = smoother velocity, slower to notice a stop/bounce.
+                            # Simulated: 0.2 gives ~0.1 m/s velocity error with 3% camera noise and
+                            # notices a sudden stop in ~0.3 s. Retune on recorded bags.
+  init_speed_sigma: 2.0     # m/s, velocity uncertainty of a new track
+  min_meas_sigma: 0.01      # m, floor on measurement noise
+  gate: 13.8                # Mahalanobis gate (chi-square, 2 dof, 99.9%)
+  confirm_hits: 3           # hits needed ...
+  confirm_window: 0.7       # ... within this many seconds to confirm a track
+  tentative_timeout: 0.45   # s without a hit before an unconfirmed track is dropped
+  confirmed_timeout: 0.8    # s without a hit before a confirmed track is dropped
+  history_window: 1.0       # s kept for re-ordering late measurements (LiDAR arrives late)
+  max_tracks: 8
+  merge_distance: 0.15      # m, duplicate tracks closer than this are merged
+  moving_speed: 0.15        # m/s, "moving" means faster than this ...
+  moving_sigmas: 2.0        # ... and this many sigmas above zero
+  publish_rate: 30.0        # Hz for /evade/tracks
+  publish_tentative: false  # also publish unconfirmed tracks
+  prediction_horizon: 3.0   # s of predicted path drawn in rviz
+  odom_frame: odom

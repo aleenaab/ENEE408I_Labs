@@ -1,0 +1,72 @@
+<?xml version="1.0"?>
+<!--
+  Perception: camera + ball detector + LiDAR detector + tracker. The robot does NOT move.
+  Run ON THE PI after the TurtleBot is up:
+      roslaunch turtlebot3_bringup turtlebot3_robot.launch      (or pass bringup:=true)
+      roslaunch evader perception.launch
+  Watch from a laptop:  rostopic echo /evade/tracks     rqt_image_view /evade/debug_image
+                        rviz (fixed frame odom): MarkerArray /evade/track_markers + /evade/lidar_markers,
+                        Map /evade/lidar_background, LaserScan /scan
+  Keep moving things out of the LiDAR's view for the first ~2 s (background learning).
+
+  Camera mount (MEASURE on the robot), relative to base_footprint
+  (the floor point under the wheel axle centre, x forward, y left, z up):
+    mount_x/y/z     position of the camera lens (m)
+    mount_yaw       direction it looks: 0 = forward, 1.5708 = left (sideways stance), -1.5708 = right
+    mount_pitch     downward tilt in rad (positive = looking down)
+-->
+<launch>
+  <arg name="bringup" default="false" doc="also start turtlebot3_robot.launch (motors, LiDAR)"/>
+  <arg name="web_video" default="false" doc="start web_video_server on :8080 for camera_viewer.py"/>
+  <arg name="state_publisher" default="true"
+       doc="robot_state_publisher for base_footprint->base_link->base_scan TF (turtlebot3_remote.launch). Harmless if the laptop also runs it."/>
+  <arg name="camera" default="true"/>
+  <arg name="lidar" default="true"/>
+  <arg name="tracker" default="true"/>
+
+  <arg name="device" default="0"/>
+  <arg name="width" default="320"/>
+  <arg name="height" default="240"/>
+  <arg name="fps" default="30"/>
+  <arg name="v4l2_controls" default="" doc="e.g. exposure_auto=1,exposure_absolute=80"/>
+  <arg name="calibration" default="$(find evader)/config/camera_intrinsics.yaml"/>
+
+  <arg name="mount_x" default="0.00"/>
+  <arg name="mount_y" default="0.05"/>
+  <arg name="mount_z" default="0.20"/>
+  <arg name="mount_yaw" default="1.5708"/>
+  <arg name="mount_pitch" default="0.10"/>
+  <arg name="mount_roll" default="0.0"/>
+
+  <include if="$(arg bringup)" file="$(find turtlebot3_bringup)/launch/turtlebot3_robot.launch"/>
+  <include if="$(arg state_publisher)" file="$(find turtlebot3_bringup)/launch/turtlebot3_remote.launch"/>
+
+  <rosparam command="load" file="$(find evader)/config/evader.yaml" ns="evade"/>
+
+  <!-- base_footprint -> camera_link (mount) -> camera_optical_frame (REP-103 optical axes) -->
+  <node pkg="tf2_ros" type="static_transform_publisher" name="camera_mount_tf"
+        args="$(arg mount_x) $(arg mount_y) $(arg mount_z) $(arg mount_yaw) $(arg mount_pitch) $(arg mount_roll) base_footprint camera_link"/>
+  <node pkg="tf2_ros" type="static_transform_publisher" name="camera_optical_tf"
+        args="0 0 0 -1.5708 0 -1.5708 camera_link camera_optical_frame"/>
+
+  <group if="$(arg camera)">
+  <node pkg="evader" type="camera_publisher.py" name="camera_publisher" output="screen">
+    <param name="device" value="$(arg device)"/>
+    <param name="width" value="$(arg width)"/>
+    <param name="height" value="$(arg height)"/>
+    <param name="fps" value="$(arg fps)"/>
+    <param name="v4l2_controls" value="$(arg v4l2_controls)"/>
+    <param name="camera_info_url" value="$(arg calibration)"/>
+    <param name="frame_id" value="camera_optical_frame"/>
+  </node>
+
+  <node pkg="evader" type="ball_detector.py" name="ball_detector" output="screen">
+    <param name="target_frame" value="base_footprint"/>
+  </node>
+  </group>
+
+  <node if="$(arg lidar)" pkg="evader" type="lidar_detector.py" name="lidar_detector" output="screen"/>
+  <node if="$(arg tracker)" pkg="evader" type="ball_tracker.py" name="ball_tracker" output="screen"/>
+
+  <node if="$(arg web_video)" pkg="web_video_server" type="web_video_server" name="web_video_server"/>
+</launch>
