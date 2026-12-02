@@ -137,7 +137,7 @@ rosrun evader range_check.py
 Set the printed `radius_bias_px` in `evader.yaml`. If it warns that the scale k is far from 1, redo step 2 or re-measure the ball first.
 **Done when:** the fused range is within ±10% from 0.5 to 3 m (milestone M1).
 
-**6. Check that the LiDAR sees the ball.** The LiDAR detector needs the `odom → base_scan` transform. `perception.launch` starts the TurtleBot's `robot_state_publisher` for it (`state_publisher:=false` turns that off). If the log says `no TF odom <- base_scan`, that part isn't running. Start perception with the area clear, then roll or place the ball 0.5–3 m away:
+**6. Check that the LiDAR sees the ball.** The LiDAR detector needs the `odom → base_scan` transform. `perception.launch` publishes the Burger's fixed LiDAR position itself (`scan_tf`), so no URDF or `xacro` is needed. If you also run `turtlebot3_remote.launch` (robot_state_publisher) anywhere, pass `scan_tf:=false`, or `base_scan` will have two parents. If the log says `no TF odom <- base_scan`, `turtlebot3_robot.launch` probably isn't running (it provides `odom`). Start perception with the area clear, then roll or place the ball 0.5–3 m away:
 ```bash
 rostopic echo /evade/lidar_det/range
 ```
