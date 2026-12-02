@@ -1,0 +1,25 @@
+# PLACEHOLDER camera calibration (ROS camera_calibration "ost.yaml" format).
+# Replace this whole file with the ost.yaml produced by:
+#   rosrun camera_calibration cameracalibrator.py --size 8x6 --square 0.025 image:=/camera/image_raw camera:=/camera
+# Calibrate at the SAME resolution the camera publisher uses (320x240 by default).
+# The values below assume a 60 degree horizontal FOV webcam at 320x240 and no distortion.
+image_width: 320
+image_height: 240
+camera_name: webcam
+camera_matrix:
+  rows: 3
+  cols: 3
+  data: [277.1, 0.0, 160.0, 0.0, 277.1, 120.0, 0.0, 0.0, 1.0]
+distortion_model: plumb_bob
+distortion_coefficients:
+  rows: 1
+  cols: 5
+  data: [0.0, 0.0, 0.0, 0.0, 0.0]
+rectification_matrix:
+  rows: 3
+  cols: 3
+  data: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]
+projection_matrix:
+  rows: 3
+  cols: 4
+  data: [277.1, 0.0, 160.0, 0.0, 0.0, 277.1, 120.0, 0.0, 0.0, 0.0, 1.0, 0.0]
