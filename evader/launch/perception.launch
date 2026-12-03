@@ -18,8 +18,12 @@
 <launch>
   <arg name="bringup" default="false" doc="also start turtlebot3_robot.launch (motors, LiDAR)"/>
   <arg name="web_video" default="false" doc="start web_video_server on :8080 for camera_viewer.py"/>
-  <arg name="state_publisher" default="true"
-       doc="robot_state_publisher for base_footprint->base_link->base_scan TF (turtlebot3_remote.launch). Harmless if the laptop also runs it."/>
+  <arg name="scan_tf" default="true"
+       doc="publish the Burger's fixed base_footprint->base_scan transform ourselves (no xacro/URDF needed).
+            Set false only if robot_state_publisher (turtlebot3_remote.launch) is running somewhere,
+            otherwise base_scan would get two parents."/>
+  <arg name="state_publisher" default="false"
+       doc="instead of scan_tf: run turtlebot3_remote.launch (needs ros-noetic-xacro and robot_state_publisher)"/>
   <arg name="camera" default="true"/>
   <arg name="lidar" default="true"/>
   <arg name="tracker" default="true"/>
@@ -28,7 +32,8 @@
   <arg name="width" default="320"/>
   <arg name="height" default="240"/>
   <arg name="fps" default="30"/>
-  <arg name="v4l2_controls" default="" doc="e.g. exposure_auto=1,exposure_absolute=80"/>
+  <arg name="v4l2_controls" default="exposure_auto_priority=0"
+       doc="stop auto-exposure from lowering the frame rate; or e.g. exposure_auto=1,exposure_absolute=100"/>
   <arg name="calibration" default="$(find evader)/config/camera_intrinsics.yaml"/>
 
   <arg name="mount_x" default="0.00"/>
@@ -40,6 +45,10 @@
 
   <include if="$(arg bringup)" file="$(find turtlebot3_bringup)/launch/turtlebot3_robot.launch"/>
   <include if="$(arg state_publisher)" file="$(find turtlebot3_bringup)/launch/turtlebot3_remote.launch"/>
+  <!-- LiDAR position on a TurtleBot3 Burger (URDF: base_footprint->base_link z 0.010, base_link->base_scan
+       x -0.032 z 0.172). Only needed when robot_state_publisher is not running. -->
+  <node if="$(arg scan_tf)" pkg="tf2_ros" type="static_transform_publisher" name="scan_tf"
+        args="-0.032 0 0.182 0 0 0 base_footprint base_scan"/>
 
   <rosparam command="load" file="$(find evader)/config/evader.yaml" ns="evade"/>
 

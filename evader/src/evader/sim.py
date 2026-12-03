@@ -227,7 +227,7 @@ class SimWorld:
                 for tr in self.tracker.tracks:
                     x, p = tr.state(t)
                     tracks.append(threat.TrackState(tr.id, x, p, t, tr.is_moving(t), tr.confirmed,
-                                                    t - tr.created))
+                                                    t - tr.created, tr.sources))
                 inp = brain.BrainInputs(now=t, pose=tuple(self.odom), vel=(self.robot.v, self.robot.w),
                                         pose_time=t, scan_base=scan_pts, scan_time=scan_time,
                                         tracks=tracks, tracks_time=t, enabled=enabled)

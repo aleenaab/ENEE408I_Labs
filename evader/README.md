@@ -46,12 +46,14 @@ On synthetic frames the fused range is within about 5% from 0.5 m to 4 m. Real a
 
 ### How the LiDAR detector works
 
-1. For the first ~2 s (10 scans) it records everything it sees into a 5 cm grid in the `odom` frame. That's the **background**: walls, furniture, table legs. **Keep people and balls out of view during that time**, or relearn it with `rostopic pub -1 /evade/reset_background std_msgs/Empty`. If the robot moves while learning, it starts over.
+1. For the first ~3 s (25 scans) it records everything it sees into a 5 cm grid in the `odom` frame. That's the **background**: walls, furniture, table legs. **Keep people and balls out of view during that time**, or relearn it with `rostopic pub -1 /evade/reset_background std_msgs/Empty`. If the robot moves while learning, it starts over.
 2. Each new scan is compared with the background. Points in cells that were empty before are **foreground**. Because the grid is in `odom`, this keeps working while the robot dodges.
 3. Neighbouring foreground beams are grouped. A group is kept only if its angular width and depth match a ball of the configured diameter at that distance, so large objects and walls are rejected.
 4. The ball center is the closest point plus one radius, refined with a circle fit when there are 4 or more points.
-5. Anything that sits still for ~5 s becomes background too (a parked ball, a moved chair). The camera still sees it.
-6. **Timing:** the LDS-01 driver stamps a scan when the 0.2 s rotation *ends*, so each beam is back-dated to when it was actually measured (`beam_timing: end`). Without this, a 1 m/s ball would be placed up to 20 cm off.
+5. Things that stay put become background too: a parked ball, a moved chair, or the flickering edge of a table leg. Each cell keeps a decaying hit score (`learn_decay`, `learn_score`). A rolling ball only hits each cell once or twice, so it never gets absorbed. The camera still sees a parked ball.
+6. **Timing:** the driver stamps a scan when the rotation *ends*, so each beam is back-dated to when it was actually measured (`beam_timing: end`). The rotation period is measured from the scans; our robot's LiDAR runs at about 9 Hz.
+7. **Turning:** at 2.4 rad/s the robot turns about 15° during one scan. Each beam is placed using the robot's pose interpolated between the first and last beam (de-skew). While the robot moves fast, the background gets one extra cell of padding, and nothing new is learned.
+8. Returns closer than 0.22 m (`min_range`) are ignored, because they're usually the robot's own mounts.
 
 In simulation with up to 3% range noise, it finds the ball 95–100% of the time out to 3.5 m, with center error from 0.5 to 8 cm and no false detections in an empty room.
 
@@ -75,13 +77,14 @@ In simulation with up to 3% range noise, it finds the ball 95–100% of the time
 
 ### Simulation results (`tools/sim_dodge.py`)
 
-The real tracker and brain run against simulated sensors. Balls are rolled at the robot from 2.6–3.2 m, aimed within ±5 cm, using the Week 9 robot speeds. Figures are pooled over 3 sets of 30 trials:
+The real tracker and brain run against simulated sensors. Balls are rolled at the robot from 2.6–3.2 m, aimed within ±5 cm, using **our robot's measured speeds** (0.20 m/s, 2.4 rad/s). Figures are from 60 trials per speed (30 for "any direction"):
 
-| Ball speed | 0.5 | 0.7 | 0.9 | 1.1 | 1.3 | 1.6 | 2.0 m/s |
-|---|---|---|---|---|---|---|---|
-| From the camera side (±25°) | 100% | 100% | 99% | 100% | 100% | 64% | 8% |
-| Shield deployed | 0% | 6% | 28% | 68% | 88% | 99% | 100% |
-| From any direction | 100% | | 82% | | 40% | | |
+| Ball speed | 0.5 | 0.9 | 1.3 | 1.6 | 2.0 m/s |
+|---|---|---|---|---|---|
+| From the camera side (±25°) | 100% | 100% | 98% | 85% | 27% |
+| From any direction | 100% | 90% | 50% | | |
+
+The shield deploys on almost every ball the robot can't dodge.
 
 - The robot comes home to within about 2 cm every time.
 - A static ball never triggered a dodge, and a ball passing 0.9 m wide was ignored.
@@ -137,7 +140,7 @@ rosrun evader range_check.py
 Set the printed `radius_bias_px` in `evader.yaml`. If it warns that the scale k is far from 1, redo step 2 or re-measure the ball first.
 **Done when:** the fused range is within ±10% from 0.5 to 3 m (milestone M1).
 
-**6. Check that the LiDAR sees the ball.** The LiDAR detector needs the `odom → base_scan` transform. `perception.launch` starts the TurtleBot's `robot_state_publisher` for it (`state_publisher:=false` turns that off). If the log says `no TF odom <- base_scan`, that part isn't running. Start perception with the area clear, then roll or place the ball 0.5–3 m away:
+**6. Check that the LiDAR sees the ball.** The LiDAR detector needs the `odom → base_scan` transform. `perception.launch` publishes the Burger's fixed LiDAR position itself (`scan_tf`), so no URDF or `xacro` is needed. If you also run `turtlebot3_remote.launch` (robot_state_publisher) anywhere, pass `scan_tf:=false`, or `base_scan` will have two parents. If the log says `no TF odom <- base_scan`, `turtlebot3_robot.launch` probably isn't running (it provides `odom`). Start perception with the area clear, then roll or place the ball 0.5–3 m away:
 ```bash
 rostopic echo /evade/lidar_det/range
 ```
@@ -185,7 +188,12 @@ Start with slow rolls (0.3–0.5 m/s) from the camera side and increase the spee
 | Never comes home (`waiting: ...` in the log) | The way home looks blocked: check `/evade/plan_markers` and the LiDAR. Lower `brain/clear_margin` |
 | Home drifts over many cycles | Make sure `brain/icp_enabled` is true and there are walls within ~3 m for the scan matching |
 
+| Phantom LiDAR tracks (`track N confirmed ... from lidar` with no ball around) | Restart with the area clear for 3 s. Raise `lidar_detector/background_dilate` to 2. Lower `learn_score`. Raise `brain/lidar_only_min_age` |
+| `control step took ... ms` warnings | Normal right after startup. If frequent, lower `planner/ball_horizon` or remove candidates (`planner/drive_distances`, `arc_durations`) |
+
 Always re-run `python3 tools/sim_dodge.py --set group.key=value` with a change before trying it on the robot.
+
+**First real run (2026-12-04):** the full loop worked: dodge, hold, return, and ICP re-alignment within 1–2 cm. The run exposed LiDAR phantoms (9 Hz LiDAR, smear while turning, flickering furniture), Pi planning spikes up to 280 ms, and an uncalibrated camera. The first two are fixed in code. The camera needs bring-up steps 2–5.
 
 ## Topics
 

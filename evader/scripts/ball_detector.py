@@ -50,6 +50,9 @@ class BallDetectorNode:
         # Stats, logged every 5 s
         self.n_frames = self.n_detections = self.n_disagree = 0
         self.proc_time = 0.0
+        self.latency_sum = self.latency_max = 0.0   # image capture -> detector start (s)
+        self.n_skipped = 0                          # frames dropped because we were still busy
+        self.last_seq = None
         self.stats_start = time.monotonic()
 
         self.tf_buffer = tf2_ros.Buffer()
@@ -117,6 +120,13 @@ class BallDetectorNode:
     # ------------------------------------------------------------------ #
     def image_callback(self, msg):
         started = time.monotonic()
+        latency = rospy.get_time() - msg.header.stamp.to_sec()
+        if 0.0 <= latency < 5.0:
+            self.latency_sum += latency
+            self.latency_max = max(self.latency_max, latency)
+        if self.last_seq is not None and msg.header.seq > self.last_seq + 1:
+            self.n_skipped += msg.header.seq - self.last_seq - 1
+        self.last_seq = msg.header.seq
         try:
             frame = self.bridge.imgmsg_to_cv2(msg, desired_encoding="bgr8")
         except CvBridgeError as error:
@@ -176,13 +186,15 @@ class BallDetectorNode:
         if elapsed < 5.0:
             return
         if self.n_frames:
-            rospy.loginfo("ball_detector: %.1f fps in, detections %d/%d, %.1f ms/frame%s",
+            rospy.loginfo("ball_detector: %.1f fps in, detections %d/%d, %.1f ms/frame, image age %.0f ms "
+                          "(max %.0f), %d frames skipped%s",
                           self.n_frames / elapsed, self.n_detections, self.n_frames,
                           1000.0 * self.proc_time / self.n_frames,
+                          1000.0 * self.latency_sum / self.n_frames, 1000.0 * self.latency_max, self.n_skipped,
                           (", size/floor ranges disagreed %d times (check ball diameter and camera "
                            "tilt)" % self.n_disagree) if self.n_disagree else "")
-        self.n_frames = self.n_detections = self.n_disagree = 0
-        self.proc_time = 0.0
+        self.n_frames = self.n_detections = self.n_disagree = self.n_skipped = 0
+        self.proc_time = self.latency_sum = self.latency_max = 0.0
         self.stats_start = time.monotonic()
 
 

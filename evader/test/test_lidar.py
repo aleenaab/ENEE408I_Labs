@@ -129,7 +129,7 @@ class LidarTests(unittest.TestCase):
         self.assertLess(np.hypot(*(centres[0] - truth)), 0.03)
 
     def test_parked_object_is_learned(self):
-        params = lidar.LidarParams(learn_scans=5)
+        params = lidar.LidarParams()
         grid, _ = background(params=params)
         parked = [(1.0, -0.5, BALL_R)]
         for _ in range(5):
@@ -140,12 +140,40 @@ class LidarTests(unittest.TestCase):
         self.assertEqual(len(balls), 0)              # now part of the background
 
     def test_moving_ball_is_not_learned(self):
-        params = lidar.LidarParams(learn_scans=5)
+        params = lidar.LidarParams()
         grid, _ = background(params=params)
         for k in range(10):
             balls, _, _, fg, pts = detect(grid, params, (0, 0, 0), [(1.5 - 0.15 * k, 0.6, BALL_R)])
             grid.learn(pts[fg])
             self.assertEqual(len(balls), 1)
+
+    def test_deskew_removes_smear_while_turning(self):
+        grid, params = background()
+        # The robot turns 15 deg during one scan: beam i is taken at an interpolated yaw.
+        pose0, pose1 = (0.0, 0.0, 0.0), (0.0, 0.0, math.radians(15))
+        frac = np.arange(N_BEAMS) / (N_BEAMS - 1)
+        ranges = np.array([raycast((0.0, 0.0, f * pose1[2]))[i] for i, f in enumerate(frac)])
+        angles, r, valid, xy = lidar.scan_to_points(ranges, 0.0, INC, 0.12, 3.5, params)
+        naive = lidar.to_frame(xy, 0.0, 0.0, 0.5 * pose1[2])          # one pose for the whole scan
+        deskewed = lidar.deskew_to_frame(xy, pose0, pose1, frac)
+        smeared = int((valid & grid.foreground(naive)).sum())
+        clean = int((valid & grid.foreground(deskewed)).sum())
+        self.assertGreater(smeared, 20)                                  # walls show up as "new" objects
+        self.assertLessEqual(clean, 2)
+
+    def test_flickering_furniture_is_learned(self):
+        params = lidar.LidarParams()
+        grid, _ = background(params=params)
+        leg = [(1.2, -0.8, 0.03)]                    # a thin chair leg the LiDAR only sometimes sees
+        rng = np.random.default_rng(1)
+        seen_late = 0
+        for k in range(60):
+            visible = rng.random() < 0.4
+            _, _, _, fg, pts = detect(grid, params, (0, 0, 0), leg if visible else [])
+            grid.learn(pts[fg])
+            if k >= 40 and visible:
+                seen_late += int(fg.sum())
+        self.assertEqual(seen_late, 0)               # absorbed into the background
 
     def test_params_from_dict_casts_types(self):
         p = lidar.LidarParams.from_dict({"min_points": 3.0, "max_gap": 1, "unknown": 5})

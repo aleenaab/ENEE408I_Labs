@@ -18,6 +18,8 @@
   <arg name="dynamics_file" default="" doc="dynamics_*.yaml from measure_dynamics.py (overrides robot: params)"/>
   <arg name="web_video" default="false"/>
   <arg name="device" default="0"/>
+  <arg name="v4l2_controls" default="exposure_auto_priority=0"/>
+  <arg name="scan_tf" default="true"/>
   <arg name="mount_x" default="0.00"/>
   <arg name="mount_y" default="0.05"/>
   <arg name="mount_z" default="0.20"/>
@@ -28,6 +30,8 @@
     <arg name="bringup" value="$(arg bringup)"/>
     <arg name="web_video" value="$(arg web_video)"/>
     <arg name="device" value="$(arg device)"/>
+    <arg name="v4l2_controls" value="$(arg v4l2_controls)"/>
+    <arg name="scan_tf" value="$(arg scan_tf)"/>
     <arg name="mount_x" value="$(arg mount_x)"/>
     <arg name="mount_y" value="$(arg mount_y)"/>
     <arg name="mount_z" value="$(arg mount_z)"/>

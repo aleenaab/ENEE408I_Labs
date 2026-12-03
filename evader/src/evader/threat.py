@@ -50,6 +50,7 @@ class TrackState:
     moving: bool = True
     confirmed: bool = True
     age: float = 1e9               # s since the track started
+    sources: int = 3               # bitmask: 1 camera, 2 LiDAR (tracking.SOURCE_*)
 
     def at(self, t, accel_noise=0.2):
         """The same track predicted to time t."""
@@ -58,7 +59,7 @@ class TrackState:
             return self
         f = tracking.transition(dt)
         return TrackState(self.id, f @ self.x, f @ self.p @ f.T + tracking.process_noise(dt, accel_noise),
-                          t, self.moving, self.confirmed, self.age + dt)
+                          t, self.moving, self.confirmed, self.age + dt, self.sources)
 
     @property
     def speed(self):

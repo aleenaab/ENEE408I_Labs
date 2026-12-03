@@ -49,7 +49,14 @@ class LidarDetectorNode:
         #   end:   stamp = end of rotation (LDS-01 default)    start: stamp = start of rotation
         #   time_increment: trust scan.time_increment           none:  every beam at the stamp
         self.beam_timing = str(cfg.get("beam_timing", "end"))
-        self.scan_period = float(cfg.get("scan_period", 0.2))
+        # Rotation period. 0 = measure it from the scan stamps (LDS-01 ~5 Hz, LDS-02 ~9-10 Hz).
+        self.fixed_period = float(cfg.get("scan_period", 0.0))
+        self.scan_period = self.fixed_period or 0.2
+        self.last_stamp = None
+        self.period_reported = False
+        # Turning faster than this during one scan -> use the wider background padding.
+        self.motion_yaw = math.radians(float(cfg.get("motion_yaw_deg", 3.0)))
+        self.motion_dist = float(cfg.get("motion_dist", 0.02))
         self.ball_radius = 0.5 * float(rospy.get_param("/evade/ball/diameter", 0.22))
         if self.ball_radius * 2 < 0.19:
             rospy.logwarn("lidar_detector: a %.2f m ball is probably shorter than the LiDAR scan plane "
@@ -58,7 +65,7 @@ class LidarDetectorNode:
         self.lock = threading.Lock()
         self.grid = None
         self.ref_pose = None
-        self.stats = {"scans": 0, "fg": 0, "balls": 0, "rejected": 0, "tf_fail": 0}
+        self.stats = {"scans": 0, "fg": 0, "balls": 0, "rejected": 0, "tf_fail": 0, "moving": 0}
         self.stats_start = time.monotonic()
 
         self.tf_buffer = tf2_ros.Buffer()
@@ -106,15 +113,36 @@ class LidarDetectorNode:
             offset = 0.0
         return scan.header.stamp + rospy.Duration.from_sec(offset + self.time_offset)
 
+    def update_period(self, stamp):
+        """Track the real rotation period from consecutive scan stamps."""
+        t = stamp.to_sec()
+        if self.last_stamp is not None and not self.fixed_period:
+            dt = t - self.last_stamp
+            if 0.03 < dt < 0.5:
+                self.scan_period = 0.9 * self.scan_period + 0.1 * dt
+                if not self.period_reported and self.stats["scans"] > 20:
+                    rospy.loginfo("lidar_detector: LiDAR rotates at %.1f Hz (%.3f s per scan)",
+                                  1.0 / self.scan_period, self.scan_period)
+                    self.period_reported = True
+        self.last_stamp = t
+
     def scan_cb(self, scan):
-        # One pose for the whole scan, at mid-rotation (the robot moves <= 2 cm in half a scan).
-        pose = self.sensor_pose(scan.header.frame_id, self.beam_time(scan, 0.5 * len(scan.ranges)))
-        if pose is None:
+        self.update_period(scan.header.stamp)
+        n = len(scan.ranges)
+        # Pose at the first and last beam; every beam gets an interpolated pose (de-skew).
+        pose0 = self.sensor_pose(scan.header.frame_id, self.beam_time(scan, 0))
+        pose1 = self.sensor_pose(scan.header.frame_id, self.beam_time(scan, n - 1))
+        if pose0 is None or pose1 is None:
             self.stats["tf_fail"] += 1
             return
+        pose = ((pose0[0] + pose1[0]) / 2, (pose0[1] + pose1[1]) / 2,
+                pose0[2] + 0.5 * geometry.wrap_angle(pose1[2] - pose0[2]))
+        moving = (abs(geometry.wrap_angle(pose1[2] - pose0[2])) > self.motion_yaw or
+                  math.hypot(pose1[0] - pose0[0], pose1[1] - pose0[1]) > self.motion_dist)
         angles, ranges, valid, xy = lidar.scan_to_points(
             scan.ranges, scan.angle_min, scan.angle_increment, scan.range_min, scan.range_max, self.params)
-        pts_odom = lidar.to_frame(xy, *pose)
+        fraction = np.arange(n) / max(n - 1, 1)
+        pts_odom = lidar.deskew_to_frame(xy, pose0, pose1, fraction)
         full_circle = abs(scan.angle_increment) * len(scan.ranges) > 2.0 * math.pi - 2.0 * abs(scan.angle_increment)
 
         with self.lock:
@@ -123,16 +151,23 @@ class LidarDetectorNode:
                 return
             grid = self.grid
 
-        fg = valid & grid.foreground(pts_odom)
+        fg = valid & grid.foreground(pts_odom, wide=moving)
         balls, rejected = lidar.detect_balls(angles, ranges, xy, fg, scan.angle_increment,
                                              self.ball_radius, self.params, wraps=full_circle)
-        for ball in balls:
-            self.publish_ball(scan, ball, pose)
+        try:
+            for ball in balls:
+                f = ball.beam_index / max(n - 1, 1)
+                ball_pose = (pose0[0] + f * (pose1[0] - pose0[0]), pose0[1] + f * (pose1[1] - pose0[1]),
+                             pose0[2] + f * geometry.wrap_angle(pose1[2] - pose0[2]))
+                self.publish_ball(scan, ball, ball_pose)
+        except rospy.ROSException:
+            return                                   # shutting down
         with self.lock:
-            if grid.learn(pts_odom[fg]):
+            if not moving and grid.learn(pts_odom[fg]):   # only learn from clean (still) scans
                 self.publish_grid(grid)
 
         self.stats["scans"] += 1
+        self.stats["moving"] = self.stats.get("moving", 0) + int(moving)
         self.stats["fg"] += int(fg.sum())
         self.stats["balls"] += len(balls)
         self.stats["rejected"] += len(rejected)
@@ -228,8 +263,9 @@ class LidarDetectorNode:
             return
         s = self.stats
         n = max(s["scans"], 1)
-        rospy.loginfo("lidar_detector: %.1f scans/s, %.1f foreground pts/scan, %d ball detections, "
-                      "%d rejected clusters%s", s["scans"] / elapsed, s["fg"] / n, s["balls"], s["rejected"],
+        rospy.loginfo("lidar_detector: %.1f scans/s (%d while moving), %.1f foreground pts/scan, "
+                      "%d ball detections, %d rejected clusters%s", s["scans"] / elapsed, s["moving"],
+                      s["fg"] / n, s["balls"], s["rejected"],
                       (", %d TF failures" % s["tf_fail"]) if s["tf_fail"] else "")
         self.stats = {k: 0 for k in s}
         self.stats_start = time.monotonic()

@@ -143,7 +143,7 @@ class EvaderBrainNode:
             x = np.array([t.position.x, t.position.y, t.velocity.x, t.velocity.y])
             p = np.array(t.covariance, dtype=float).reshape(4, 4)
             tracks.append(threat.TrackState(t.id, x, p, t.header.stamp.to_sec() or msg.header.stamp.to_sec(),
-                                            t.moving, t.confirmed, t.age))
+                                            t.moving, t.confirmed, t.age, t.sources))
         with self.lock:
             self.tracks = tracks
             self.tracks_time = rospy.get_time()
