@@ -24,9 +24,15 @@ class LidarParams:
     grid_resolution: float = 0.05     # m per background cell
     grid_size: float = 12.0           # m, side of the square grid centred on where the robot started
     background_dilate: int = 1        # cells of padding around background hits (absorbs noise/drift)
-    reference_scans: int = 10         # scans averaged into the initial background (robot still, area clear)
-    learn_scans: int = 25             # a foreground cell hit this many scans in a row becomes background (0 = off)
-    min_range: float = 0.15
+    motion_dilate: int = 2            # padding used while the robot turns/drives fast (residual smear)
+    reference_scans: int = 25         # scans in the initial background (robot still, area clear; ~3 s at 9 Hz)
+    # Things that stay put become background. Each cell keeps a decaying hit score
+    # (score = learn_decay * score + hit); at learn_score it joins the background. Unlike a
+    # "N scans in a row" rule this also absorbs flickering edges of furniture, while a rolling
+    # ball (1-2 hits per cell) never gets near the threshold. learn_score 0 = never learn.
+    learn_decay: float = 0.95
+    learn_score: float = 4.0
+    min_range: float = 0.22           # m; closer returns are usually the robot's own mounts/cables
     max_range: float = 3.5
     max_gap: float = 0.10             # m between neighbouring beams in one cluster (+ gap_sigmas * range noise)
     gap_sigmas: float = 3.0
@@ -67,6 +73,22 @@ def scan_to_points(ranges, angle_min, angle_increment, range_min, range_max, par
     return angles, r, valid, xy
 
 
+def deskew_to_frame(xy, pose0, pose1, fraction):
+    """Like to_frame, but each beam gets its own pose, interpolated between pose0 (first beam)
+    and pose1 (last beam) by `fraction` (0..1 per beam). Removes the smear a turning robot
+    puts into one 360 deg scan (at 2.4 rad/s the robot turns ~15 deg during a 0.1 s scan)."""
+    f = np.asarray(fraction, dtype=float)
+    dyaw = math.atan2(math.sin(pose1[2] - pose0[2]), math.cos(pose1[2] - pose0[2]))
+    x = pose0[0] + f * (pose1[0] - pose0[0])
+    y = pose0[1] + f * (pose1[1] - pose0[1])
+    yaw = pose0[2] + f * dyaw
+    c, s = np.cos(yaw), np.sin(yaw)
+    out = np.empty_like(xy)
+    out[:, 0] = c * xy[:, 0] - s * xy[:, 1] + x
+    out[:, 1] = s * xy[:, 0] + c * xy[:, 1] + y
+    return out
+
+
 def to_frame(xy, x, y, yaw):
     """Rotate/translate 2D points by a pose (x, y, yaw)."""
     c, s = math.cos(yaw), math.sin(yaw)
@@ -104,7 +126,8 @@ class BackgroundGrid:
         self.origin = np.asarray(center_xy, dtype=float) - 0.5 * self.n * self.res
         self.hits = np.zeros((self.n, self.n), dtype=bool)        # raw background cells
         self.background = np.zeros((self.n, self.n), dtype=bool)  # dilated
-        self.streak = np.zeros((self.n, self.n), dtype=np.uint16)
+        self.background_wide = np.zeros((self.n, self.n), dtype=bool)  # dilated more (robot moving)
+        self.score = np.zeros((self.n, self.n), dtype=np.float32)
         self.reference_count = 0
 
     @property
@@ -113,24 +136,32 @@ class BackgroundGrid:
 
     def cells(self, pts):
         """Integer cell indices and an inside-the-grid mask for odom points (NaNs are outside)."""
-        idx = np.floor((pts - self.origin) / self.res)
-        inside = np.all(np.isfinite(idx), axis=1)
-        inside &= np.all((idx >= 0) & (idx < self.n), axis=1)
+        pts = np.asarray(pts, dtype=float).reshape(-1, 2)
+        finite = np.all(np.isfinite(pts), axis=1)
+        idx = np.zeros((len(pts), 2))
+        idx[finite] = np.floor((pts[finite] - self.origin) / self.res)
+        inside = finite & np.all((idx >= 0) & (idx < self.n), axis=1)
         idx = np.where(inside[:, None], idx, 0).astype(int)
         return idx[:, 0], idx[:, 1], inside
+
+    def _rebuild(self):
+        self.background = _dilate(self.hits, self.params.background_dilate)
+        self.background_wide = _dilate(self.hits, max(self.params.motion_dilate, self.params.background_dilate))
 
     def add_reference(self, pts):
         ix, iy, inside = self.cells(pts)
         self.hits[ix[inside], iy[inside]] = True
         self.reference_count += 1
         if self.ready:
-            self.background = _dilate(self.hits, self.params.background_dilate)
+            self._rebuild()
 
-    def foreground(self, pts):
-        """True for points that land in a cell the static world never occupied."""
+    def foreground(self, pts, wide=False):
+        """True for points that land in a cell the static world never occupied.
+        wide=True uses the extra padding (for scans taken while the robot moves fast)."""
         ix, iy, inside = self.cells(pts)
+        grid = self.background_wide if wide else self.background
         fg = np.zeros(len(pts), dtype=bool)
-        fg[inside] = ~self.background[ix[inside], iy[inside]]
+        fg[inside] = ~grid[ix[inside], iy[inside]]
         return fg
 
     def learn(self, pts_fg):
@@ -138,18 +169,19 @@ class BackgroundGrid:
 
         Returns True if the background changed.
         """
-        k = self.params.learn_scans
-        if k <= 0:
+        if self.params.learn_score <= 0:
             return False
-        hit = np.zeros_like(self.streak, dtype=bool)
+        self.score *= self.params.learn_decay
         ix, iy, inside = self.cells(pts_fg)
+        hit = np.zeros(self.score.shape, dtype=bool)
         hit[ix[inside], iy[inside]] = True
-        self.streak = np.where(hit, np.minimum(self.streak + 1, 60000), 0).astype(np.uint16)
-        new = hit & (self.streak >= k) & ~self.hits
+        self.score[hit] += 1.0
+        new = hit & (self.score >= self.params.learn_score) & ~self.hits
         if not new.any():
             return False
         self.hits |= new
-        self.background = _dilate(self.hits, self.params.background_dilate)
+        self.score[new] = 0.0
+        self._rebuild()
         return True
 
 

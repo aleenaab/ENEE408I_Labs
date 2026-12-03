@@ -24,6 +24,8 @@ from evader.geometry import wrap_angle
 class BrainParams:
     trigger_count: int = 2           # consecutive threat cycles before reacting (filters one-off blips)
     min_track_age: float = 0.0       # s a track must exist before it can trigger a dodge
+    lidar_only_min_age: float = 0.4  # s a track seen ONLY by the LiDAR must exist first (real LiDARs make
+                                     # short-lived phantom tracks on furniture edges; ~4 scans at 9 Hz)
     speed_sigmas: float = 0.0        # require speed > this many sigmas of its own uncertainty (0 = off)
                                      # (simulation: both gates above only made dodging worse; reacting early wins)
     shield_speed_sigmas: float = 3.0 # deploy the shield only if the ball's speed is this confident ...
@@ -47,7 +49,7 @@ class BrainParams:
     background_reset_drift: float = 0.10  # m of accumulated correction before asking the LiDAR to relearn
     odom_timeout: float = 0.3        # s
     scan_timeout: float = 1.0
-    tracks_timeout: float = 0.5
+    tracks_timeout: float = 1.0
     fault_recover: float = 1.0       # s of fresh data before leaving FAULT
     init_settle: float = 1.0         # s of fresh data before capturing home
     stop_distance: float = 0.05      # m between the robot edge and a LiDAR point in the travel direction
@@ -253,7 +255,8 @@ class EvaderBrain:
 
         # ---- threats ---------------------------------------------------------
         eligible = [t for t in tracks if t.age >= self.p.min_track_age and
-                    t.speed > self.p.speed_sigmas * t.speed_sigma]
+                    t.speed > self.p.speed_sigmas * t.speed_sigma and
+                    not (t.sources == 2 and t.age < self.p.lidar_only_min_age)]
         threats = [threat.assess(t, inp.pose[:2], self.tp) for t in eligible]
         urgent = threat.most_urgent(threats)
         self.threat_streak = self.threat_streak + 1 if urgent else 0
@@ -376,7 +379,7 @@ class EvaderBrain:
         return self.out
 
     def _align(self, inp, now):
-        result = icp.align(inp.scan_base, self.reference_scan, iterations=20, max_points=150)
+        result = icp.align(inp.scan_base, self.reference_scan, iterations=15, max_points=100)
         if result is None or result.inliers < self.p.icp_min_inliers or result.rms > self.p.icp_max_rms:
             self.out.events.append("ICP skipped (%s)" % ("too few points" if result is None else
                                                          "poor match: %.0f%% inliers, rms %.3f m" %

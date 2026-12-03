@@ -103,7 +103,10 @@ class BallTrackerNode:
             for track in tracks:
                 out.tracks.append(self.track_msg(track, stamp, now))
             paths = {t.id: t.predict_path(now, self.horizon, 0.1) for t in tracks}
-        self.track_pub.publish(out)
+        try:
+            self.track_pub.publish(out)
+        except rospy.ROSException:
+            return                                   # shutting down
         self.announce(out.tracks)
         if self.marker_pub.get_num_connections() > 0:
             self.publish_markers(out, paths)

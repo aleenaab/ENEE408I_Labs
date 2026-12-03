@@ -35,7 +35,7 @@ class PlannerParams:
     dt: float = 0.05
     max_horizon: float = 5.0           # s simulated per candidate
     after_impact: float = 0.7          # s simulated beyond the latest time to impact
-    ball_horizon: float = 8.0          # s the balls are followed; after its plan the robot is assumed to stay
+    ball_horizon: float = 6.0          # s the balls are followed; after its plan the robot is assumed to stay
                                        # put, so retreating along the ball's path is not mistaken for safe
     obstacle_margin: float = 0.05      # m between the robot circle and any LiDAR point
     ball_point_exclusion: float = 0.25 # m around each ball's position: LiDAR points there are the ball itself
@@ -45,6 +45,8 @@ class PlannerParams:
     w_static: float = 0.5
     w_time: float = 0.1
     w_home: float = 0.3
+    relevance_distance: float = 1.0    # m: only balls predicted to pass closer than this are simulated
+    max_obstacle_points: int = 240     # LiDAR points used for clearance (subsampled; Pi CPU budget)
     continue_bonus: float = 0.05       # score/clearance bonus for sticking with the plan in progress
     reverse_contact_margin: float = 0.05  # once a dodge has a direction, only change it if every plan going
                                           # that way is predicted to come closer than this to the ball
@@ -57,7 +59,7 @@ class PlannerParams:
         for k, v in (values or {}).items():
             if k in cls.__dataclass_fields__:
                 default = getattr(cls(), k)
-                known[k] = [float(x) for x in v] if isinstance(default, list) else float(v)
+                known[k] = [float(x) for x in v] if isinstance(default, list) else type(default)(v)
         return cls(**known)
 
 
@@ -108,9 +110,10 @@ class EscapePlanner:
         self.params = params or PlannerParams()
         self.candidates = candidate_segments(model, self.params)
         self._cache = {}
+        self._warm = []                  # (vb, wb) buckets pre-computed by warm_up()
 
     # ------------------------------------------------------------------ #
-    V_STEP, W_STEP = 0.02, 0.1        # start-velocity buckets for the trajectory cache
+    V_STEP, W_STEP = 0.04, 0.3        # start-velocity buckets for the trajectory cache
 
     def _cached_trajectory(self, name, segments, horizon, vel):
         """Robot-frame simulation from the origin at a (bucketed) start velocity, cached.
@@ -120,6 +123,13 @@ class EscapePlanner:
         """
         vb, wb = int(round(vel[0] / self.V_STEP)), int(round(vel[1] / self.W_STEP))
         key = (name, vb, wb, round(horizon, 2))
+        if key not in self._cache and self._warm:
+            # Mid-acceleration speeds are not pre-computed. Re-simulating ~25 moves would take
+            # ~0.3 s on the Pi, so start from the nearest pre-computed speed instead
+            # (<= ~0.05 m/s or ~0.5 rad/s off for a fraction of a second: about 1 cm).
+            vb, wb = min(self._warm, key=lambda b: ((b[0] - vb) * self.V_STEP / self.model.v_max) ** 2 +
+                         ((b[1] - wb) * self.W_STEP / self.model.w_max) ** 2)
+            key = (name, vb, wb, round(horizon, 2))
         if key not in self._cache:
             if len(self._cache) > 5000:
                 self._cache.clear()
@@ -135,11 +145,16 @@ class EscapePlanner:
         Call once at startup so the first dodge does not pay for an empty cache."""
         horizons = np.arange(1.0, self.params.max_horizon + 1e-9, 0.5)
         v = self.model.v_max
-        velocities = [(s * f * v, 0.0) for f in (0.25, 0.5, 0.75, 1.0) for s in (1, -1)] + [(0.0, 0.0)]
+        w, wa = self.model.w_max, self.params.arc_turn_fraction * self.model.w_max
+        velocities = ([(s * f * v, 0.0) for f in (0.5, 1.0) for s in (1, -1)] + [(0.0, 0.0)] +
+                      [(0.0, s * w) for s in (1, -1)] +                       # turning in place
+                      [(sv * v, sw * wa) for sv in (1, -1) for sw in (1, -1)])  # arcs
+        self._warm = []
         for horizon in horizons:
             for vel in velocities:
                 for name, segments in self.candidates:
                     self._cached_trajectory(name, segments, float(horizon), vel)
+        self._warm = sorted({(int(round(v_ / self.V_STEP)), int(round(w_ / self.W_STEP))) for v_, w_ in velocities})
         return len(self._cache)
 
     def predict(self, executor, pose, vel, now, horizon, segments=None, name=""):
@@ -198,12 +213,15 @@ class EscapePlanner:
         return Plan(name, executor, times, poses, done_time, ball_clear, static_clear, home_dist,
                     feasible, score, reason, contact)
 
-    def ball_predictions(self, tracks, now, horizon):
-        """[(positions, danger radii)] on the planner's time grid for every moving track."""
+    def ball_predictions(self, tracks, now, horizon, relevant=None):
+        """[(positions, danger radii)] on the planner's time grid for every moving track
+        (only those whose id is in `relevant`, if given)."""
         times = np.arange(0.0, horizon + 1e-9, self.params.dt)
         out = []
         for track in tracks:
             if not track.moving or track.speed < self.tp.min_speed:
+                continue
+            if relevant is not None and track.id not in relevant:
                 continue
             positions, sigma = threat.predict_ball(track.at(now), times, self.tp.friction_decel)
             out.append((positions, self.tp.danger_radius(sigma)))
@@ -217,13 +235,20 @@ class EscapePlanner:
         for track in tracks:
             pos = track.at(now).x[:2]
             keep &= np.hypot(*(scan_odom - pos).T) > self.tp.ball_radius + self.params.ball_point_exclusion
-        return scan_odom[keep]
+        pts = scan_odom[keep]
+        if len(pts) > self.params.max_obstacle_points:
+            pts = pts[np.linspace(0, len(pts) - 1, self.params.max_obstacle_points).astype(int)]
+        return pts
+
+    def relevant_ids(self, threats):
+        return {t.track_id for t in threats if t.miss_distance < self.params.relevance_distance}
 
     def plan(self, pose, vel, now, tracks, threats, scan_odom, home_xy, current=None, prefer_vector=None,
              allow_reverse=True):
         """Evaluate all candidates (and the plan in progress, if any). Returns (best, all_plans)."""
         horizon = self.horizon_for(threats)
-        balls = self.ball_predictions(tracks, now, max(horizon, self.params.ball_horizon))
+        balls = self.ball_predictions(tracks, now, max(horizon, self.params.ball_horizon),
+                                      self.relevant_ids(threats))
         obstacles = self.obstacle_points(scan_odom, tracks, now)
         plans = []
         if current is not None:
@@ -286,5 +311,6 @@ class EscapePlanner:
         horizon = self.horizon_for(threats)
         times, poses, done = motion.simulate(executor, self.model, pose, vel, now, horizon, self.params.dt)
         return self.evaluate("continue:" + executor.name, executor, times, poses, done,
-                             self.ball_predictions(tracks, now, max(horizon, self.params.ball_horizon)),
+                             self.ball_predictions(tracks, now, max(horizon, self.params.ball_horizon),
+                                                   self.relevant_ids(threats)),
                              self.obstacle_points(scan_odom, tracks, now), home_xy)

@@ -111,6 +111,29 @@ class FaultTests(unittest.TestCase):
             out = b.step(self.inputs(2.1 + 0.05 * k))
         self.assertEqual(out.state, "IDLE")
 
+    def test_young_lidar_only_track_does_not_trigger(self):
+        b = brain.EvaderBrain()
+        for k in range(30):
+            b.step(self.inputs(0.05 * k))
+        p = np.diag([0.02 ** 2, 0.02 ** 2, 0.05 ** 2, 0.05 ** 2])
+        t0 = 1.5
+
+        def ball(now, age, sources):
+            x = np.array([0.0, 1.2 - 1.0 * (now - t0), 0.0, -1.0])
+            return threat.TrackState(1, x, p, now, True, True, age, sources)
+        for k in range(4):                               # 0.2 s of a brand-new LiDAR-only track
+            now = t0 + 0.05 * k
+            inp = self.inputs(now)
+            inp.tracks = [ball(now, 0.05 * k, 2)]
+            out = b.step(inp)
+        self.assertNotIn(out.state, ("DODGING", "DEFENDING"))
+        for k in range(4):                               # the same track seen by the camera too
+            now = t0 + 0.2 + 0.05 * k
+            inp = self.inputs(now)
+            inp.tracks = [ball(now, 0.2 + 0.05 * k, 3)]
+            out = b.step(inp)
+        self.assertIn(out.state, ("DODGING", "DEFENDING", "HOLDING"))
+
     def test_safety_stop_blocks_driving_into_a_wall(self):
         b = brain.EvaderBrain()
         wall = np.array([[0.14, y] for y in np.linspace(-0.3, 0.3, 13)])

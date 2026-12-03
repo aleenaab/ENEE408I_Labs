@@ -27,14 +27,14 @@ def _clamp(value, limit):
 
 @dataclass
 class RobotModel:
-    """Burger dynamics. Defaults come from the Week 9 stopwatch tests; replace them with the
-    numbers from tools/measure_dynamics.py (same key names)."""
-    v_max: float = 0.19            # m/s reached in practice (spec 0.22)
-    w_max: float = 1.0             # rad/s reached in practice (spec 2.84); re-measure!
-    linear_accel: float = 0.4      # m/s^2 (also used as braking)
-    angular_accel: float = 3.0     # rad/s^2
-    linear_delay: float = 0.15     # s from /cmd_vel to the wheels responding
-    angular_delay: float = 0.15
+    """Burger dynamics, measured on our robot with tools/measure_dynamics.py (2026-12-04).
+    Re-measure if the robot, battery or floor changes (same key names)."""
+    v_max: float = 0.20            # m/s reached in practice (spec 0.22)
+    w_max: float = 2.41            # rad/s reached in practice (spec 2.84): 90 deg in 0.65 s
+    linear_accel: float = 0.6      # m/s^2 (also used as braking)
+    angular_accel: float = 6.8     # rad/s^2
+    linear_delay: float = 0.08     # s from /cmd_vel to the wheels responding
+    angular_delay: float = 0.11
     radius: float = 0.11           # m, circle around base_footprint that contains the robot
 
     @classmethod

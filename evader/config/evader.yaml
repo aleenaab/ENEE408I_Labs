@@ -35,13 +35,18 @@ camera_detector:
 
 lidar_detector:
   # Background = everything the LiDAR saw while the robot was still at startup (in the odom frame).
-  # Keep the area clear of moving things for the first ~2 s, or publish to /evade/reset_background.
-  reference_scans: 10       # scans that build the background (~2 s at 5 Hz)
+  # Keep the area clear of moving things for the first ~3 s, or publish to /evade/reset_background.
+  reference_scans: 25       # scans that build the background (~3 s at 9 Hz)
   grid_resolution: 0.05     # m per background cell
   grid_size: 12.0           # m, side of the background grid centred on the start pose
   background_dilate: 1      # cells of padding around background hits
-  learn_scans: 25           # something still for this many scans (~5 s) becomes background; 0 = never
-  min_range: 0.15           # m
+  motion_dilate: 2          # padding while the robot turns/drives fast (scan smear)
+  motion_yaw_deg: 3.0       # turning more than this within one scan counts as "moving"
+  motion_dist: 0.02         # m driven within one scan that counts as "moving"
+  learn_decay: 0.95         # still things become background: decaying hit score per cell ...
+  learn_score: 4.0          # ... joins the background at this score (5 hits in a row, or flickering
+                            #     furniture edges after a few seconds). 0 = never learn
+  min_range: 0.22           # m; closer returns are usually the robot's own mounts
   max_range: 3.5            # m (LDS-01 limit; raise for an LDS-02)
   max_gap: 0.10             # m between neighbouring beams of one object ...
   gap_sigmas: 3.0           # ... plus this many range-noise sigmas
@@ -56,7 +61,7 @@ lidar_detector:
   range_sigma_rel: 0.02     #     } (LDS-01 spec: +-5% at 0.5-3.5 m)
   bearing_sigma_deg: 0.6    #     }
   beam_timing: end          # when the driver stamps a scan: end (LDS-01 driver), start, time_increment, none
-  scan_period: 0.2          # s per rotation (5 Hz)
+  scan_period: 0.0          # s per rotation; 0 = measure it (our robot's LiDAR runs at ~9 Hz)
   scan_time_offset: 0.0     # s, extra correction if LiDAR tracks lag/lead camera tracks
   odom_frame: odom
 
@@ -86,14 +91,14 @@ tracker:
 # tools/sim_dodge.py; re-run it after changing anything here.
 # ---------------------------------------------------------------------------
 robot:
-  # Replace with tools/measure_dynamics.py results, or point dynamics_file at its yaml
-  # (launch arg dynamics_file:=~/evader_logs/dynamics_XXXX.yaml).
-  v_max: 0.19               # m/s actually reached (Week 9: 4 ft in 6.5 s)
-  w_max: 1.0                # rad/s actually reached (Week 9: full turn in 6.3 s). RE-MEASURE at max command.
-  linear_accel: 0.4         # m/s^2, also used for braking
-  angular_accel: 3.0        # rad/s^2
-  linear_delay: 0.15        # s from /cmd_vel to the wheels responding
-  angular_delay: 0.15
+  # Measured on our robot with tools/measure_dynamics.py (2026-12-04). A newer measurement can be
+  # passed with the launch arg dynamics_file:=~/evader_logs/dynamics_XXXX.yaml (it overrides these).
+  v_max: 0.20               # m/s actually reached (spec 0.22)
+  w_max: 2.41               # rad/s actually reached (spec 2.84): 90 deg in 0.65 s
+  linear_accel: 0.6         # m/s^2, also used for braking
+  angular_accel: 6.8        # rad/s^2
+  linear_delay: 0.08        # s from /cmd_vel to the wheels responding
+  angular_delay: 0.11
   radius: 0.11              # m, circle around base_footprint containing the robot
 
 controller:
@@ -120,7 +125,9 @@ planner:
   arc_durations: [1.5, 2.5]                  # s
   obstacle_margin: 0.05     # m kept between the robot and any LiDAR point
   leash: 1.0                # m, never plan to end farther than this from home
-  ball_horizon: 8.0         # s the ball is followed past the robot's final spot
+  ball_horizon: 6.0         # s the ball is followed past the robot's final spot
+  relevance_distance: 1.0   # m: balls predicted to pass farther away are not simulated (saves CPU)
+  max_obstacle_points: 240  # LiDAR points used for clearance checks
   reverse_contact_margin: 0.05  # once moving, only change direction if contact is otherwise predicted
   w_ball: 2.0               # scoring weights
   w_static: 0.5
@@ -129,6 +136,7 @@ planner:
 
 brain:
   trigger_count: 2          # consecutive threat cycles (at 20 Hz) before reacting
+  lidar_only_min_age: 0.4   # s a LiDAR-only track must exist before it can trigger (filters phantoms)
   replan_period: 0.2        # s between checks of the dodge in progress
   commit_tolerance: 0.04    # m of predicted margin loss tolerated before replanning
   reverse_window: 0.08      # m: direction may still flip until the robot has moved this far
@@ -140,5 +148,5 @@ brain:
   icp_tolerance: 0.03       # m
   odom_timeout: 0.3         # s: older data -> FAULT (robot stops)
   scan_timeout: 1.0
-  tracks_timeout: 0.5
+  tracks_timeout: 1.0
   stop_distance: 0.05       # m: emergency stop if something is this close in the travel direction
