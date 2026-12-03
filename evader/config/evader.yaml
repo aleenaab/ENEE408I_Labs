@@ -31,7 +31,8 @@ camera_detector:
   max_range: 5.0            # m, discard detections farther than this
 
   fallback_hfov_deg: 60.0   # used only if no /camera/camera_info arrives (uncalibrated camera)
-  debug_rate: 5.0           # Hz for /evade/debug_image (only when someone is subscribed)
+  debug_rate: 15.0          # Hz for /evade/debug_image, only while someone watches it. The detector
+                            # itself always analyses every frame; this only affects the viewer.
 
 lidar_detector:
   # Background = everything the LiDAR saw while the robot was still at startup (in the odom frame).
