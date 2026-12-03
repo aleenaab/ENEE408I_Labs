@@ -32,7 +32,8 @@
   <arg name="width" default="320"/>
   <arg name="height" default="240"/>
   <arg name="fps" default="30"/>
-  <arg name="v4l2_controls" default="" doc="e.g. exposure_auto=1,exposure_absolute=80"/>
+  <arg name="v4l2_controls" default="exposure_auto_priority=0"
+       doc="stop auto-exposure from lowering the frame rate; or e.g. exposure_auto=1,exposure_absolute=100"/>
   <arg name="calibration" default="$(find evader)/config/camera_intrinsics.yaml"/>
 
   <arg name="mount_x" default="0.00"/>
