@@ -53,13 +53,15 @@ class SimConfig:
     obstacles: List[tuple] = field(default_factory=list)   # static circles (x, y, r)
     physics_dt: float = 1.0 / 60.0
     brain_rate: float = 20.0
-    camera_yaw: float = math.pi / 2               # sideways stance: camera looks left
+    camera_yaw: float = math.pi / 2               # sideways stance: camera looks left (used if camera_yaws empty)
+    camera_yaws: List[float] = field(default_factory=list)   # several cameras, e.g. [0, pi] = front + back
     camera_hfov_deg: float = 60.0
     camera_range: float = 4.0
     camera_rate: float = 30.0
     camera_rel_noise: float = 0.03                # along line of sight, fraction of range
     camera_tan_noise: float = 0.01                # m across
     camera_latency: float = 0.06
+    lidar_ball: bool = True                       # False = LiDAR does not detect balls (cameras only)
     lidar_rate: float = 5.0
     lidar_range: float = 3.5
     lidar_ball_noise: float = 0.03
@@ -124,11 +126,15 @@ class SimWorld:
         return np.stack([r[ok] * np.cos(rel[ok]), r[ok] * np.sin(rel[ok])], axis=1)
 
     def camera_sees(self, ball):
+        """Number of cameras that see the ball (each gives its own detection)."""
         x, y, yaw = self.robot.pose
         d = ball.p - np.array([x, y])
         rng = float(np.hypot(*d))
-        bearing = wrap_angle(math.atan2(d[1], d[0]) - yaw - self.c.camera_yaw)
-        return rng < self.c.camera_range and abs(bearing) < math.radians(self.c.camera_hfov_deg) / 2
+        if rng >= self.c.camera_range:
+            return 0
+        yaws = self.c.camera_yaws or [self.c.camera_yaw]
+        half = math.radians(self.c.camera_hfov_deg) / 2
+        return sum(1 for cy in yaws if abs(wrap_angle(math.atan2(d[1], d[0]) - yaw - cy)) < half)
 
     def camera_measurement(self, ball, t):
         d = ball.p - np.array(self.robot.pose[:2])
@@ -205,13 +211,14 @@ class SimWorld:
             # --- sensors -> tracker (with latency)
             if k % cam_every == 0:
                 for ball in balls:
-                    if ball.active(t) and self.camera_sees(ball):
-                        m = self.camera_measurement(ball, t)
-                        self.pending.append((t + c.camera_latency, m))
+                    if ball.active(t):
+                        for _ in range(self.camera_sees(ball)):
+                            m = self.camera_measurement(ball, t + 1e-4 * _)
+                            self.pending.append((t + c.camera_latency, m))
             if k % lidar_every == 0:
                 scan_pts, scan_time = self.scan(balls, t), t
                 for ball in balls:
-                    if ball.active(t) and np.hypot(*(ball.p - np.array(self.robot.pose[:2]))) < c.lidar_range:
+                    if c.lidar_ball and ball.active(t) and                             np.hypot(*(ball.p - np.array(self.robot.pose[:2]))) < c.lidar_range:
                         self.pending.append((t + c.lidar_latency, self.lidar_measurement(ball, t)))
             due = [p for p in self.pending if p[0] <= t]
             self.pending = [p for p in self.pending if p[0] > t]

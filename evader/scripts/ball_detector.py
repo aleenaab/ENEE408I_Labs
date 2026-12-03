@@ -1,9 +1,12 @@
 #!/usr/bin/env python3
 """Camera ball detector (ROS 1). Evolved from camera_code.py.
 
-Subscribes:  /camera/image_raw, /camera/camera_info, TF (target_frame <- camera optical frame)
-Publishes:   /evade/cam_det      evader/BallDetection in target_frame (default base_footprint)
-             /evade/debug_image  annotated frames, only while someone is watching
+Subscribes:  camera/image_raw, camera/camera_info (relative: run one detector per camera, each in
+             its camera's namespace, e.g. /front/camera/image_raw), TF target_frame <- optical frame
+Publishes:   /evade/cam_det      evader/BallDetection in target_frame (default base_footprint);
+                                 every camera's detector publishes here and the tracker fuses them
+             ~debug_topic        annotated frames, only while someone is watching
+                                 (default debug_image, i.e. /front/debug_image)
 
 Params:
   /evade/ball/diameter, /evade/ball/on_floor     shared ball description
@@ -36,7 +39,8 @@ class BallDetectorNode:
         self.ball_diameter = float(rospy.get_param("/evade/ball/diameter", 0.22))
         self.on_floor = bool(rospy.get_param("/evade/ball/on_floor", True))
         self.target_frame = rospy.get_param("~target_frame", "base_footprint")
-        rospy.loginfo("ball_detector: diameter=%.3f m, on_floor=%s, hsv=%s",
+        self.tag = "ball_detector[%s]" % (rospy.get_namespace().strip("/") or "camera")
+        rospy.loginfo(self.tag + ": diameter=%.3f m, on_floor=%s, hsv=%s",
                       self.ball_diameter, self.on_floor, self.params.hsv_ranges)
 
         self.bridge = CvBridge()
@@ -59,11 +63,11 @@ class BallDetectorNode:
         self.tf_listener = tf2_ros.TransformListener(self.tf_buffer)
 
         self.det_pub = rospy.Publisher("/evade/cam_det", BallDetection, queue_size=5)
-        self.debug_pub = rospy.Publisher("/evade/debug_image", Image, queue_size=1)
-        rospy.Subscriber("/camera/camera_info", CameraInfo, self.info_callback, queue_size=1)
-        rospy.Subscriber("/camera/image_raw", Image, self.image_callback,
+        self.debug_pub = rospy.Publisher(rospy.get_param("~debug_topic", "debug_image"), Image, queue_size=1)
+        rospy.Subscriber("camera/camera_info", CameraInfo, self.info_callback, queue_size=1)
+        rospy.Subscriber("camera/image_raw", Image, self.image_callback,
                          queue_size=1, buff_size=2 ** 24)
-        rospy.loginfo("ball_detector: waiting for /camera/image_raw")
+        rospy.loginfo(self.tag + ": waiting for %s", rospy.resolve_name("camera/image_raw"))
 
     # ------------------------------------------------------------------ #
     def info_callback(self, info):
@@ -71,7 +75,7 @@ class BallDetectorNode:
             return
         with self.lock:
             if self.camera_info is None:
-                rospy.loginfo("ball_detector: got calibration fx=%.1f fy=%.1f (%dx%d)",
+                rospy.loginfo(self.tag + ": got calibration fx=%.1f fy=%.1f (%dx%d)",
                               info.K[0], info.K[4], info.width, info.height)
             self.camera_info = info
 
@@ -88,7 +92,7 @@ class BallDetectorNode:
         else:
             cam = vision.PinholeCamera.from_fov(width, height, self.fallback_hfov)
             if not self.warned_uncalibrated:
-                rospy.logwarn("ball_detector: no /camera/camera_info, assuming %.0f deg HFOV. "
+                rospy.logwarn(self.tag + ": no /camera/camera_info, assuming %.0f deg HFOV. "
                               "Ranges will be rough until the camera is calibrated.", self.fallback_hfov)
                 self.warned_uncalibrated = True
         self.camera = cam
@@ -104,14 +108,14 @@ class BallDetectorNode:
                                                   rospy.Duration(0.05))
         except (tf2_ros.LookupException, tf2_ros.ConnectivityException,
                 tf2_ros.ExtrapolationException) as error:
-            rospy.logwarn_throttle(2.0, "ball_detector: no TF %s <- %s yet (%s). Is the camera "
+            rospy.logwarn_throttle(2.0, self.tag + ": no TF %s <- %s yet (%s). Is the camera "
                                    "static_transform_publisher running?", self.target_frame, frame_id, error)
             return None
         t = geometry.transform_from_msg(msg.transform)
         self.mount[frame_id] = t
         cam_pos = t[:3, 3]
         look = t[:3, :3] @ np.array([0.0, 0.0, 1.0])
-        rospy.loginfo("ball_detector: camera at (%.3f, %.3f, %.3f) m looking yaw=%.1f deg, "
+        rospy.loginfo(self.tag + ": camera at (%.3f, %.3f, %.3f) m looking yaw=%.1f deg, "
                       "down %.1f deg", cam_pos[0], cam_pos[1], cam_pos[2],
                       math.degrees(math.atan2(look[1], look[0])),
                       math.degrees(math.asin(max(-1.0, min(1.0, -look[2])))))
@@ -130,7 +134,7 @@ class BallDetectorNode:
         try:
             frame = self.bridge.imgmsg_to_cv2(msg, desired_encoding="bgr8")
         except CvBridgeError as error:
-            rospy.logwarn_throttle(2.0, "ball_detector: image conversion failed: %s", error)
+            rospy.logwarn_throttle(2.0, self.tag + ": image conversion failed: %s", error)
             return
 
         height, width = frame.shape[:2]
@@ -186,7 +190,7 @@ class BallDetectorNode:
         if elapsed < 5.0:
             return
         if self.n_frames:
-            rospy.loginfo("ball_detector: %.1f fps in, detections %d/%d, %.1f ms/frame, image age %.0f ms "
+            rospy.loginfo(self.tag + ": %.1f fps in, detections %d/%d, %.1f ms/frame, image age %.0f ms "
                           "(max %.0f), %d frames skipped%s",
                           self.n_frames / elapsed, self.n_detections, self.n_frames,
                           1000.0 * self.proc_time / self.n_frames,

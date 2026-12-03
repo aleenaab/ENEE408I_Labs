@@ -49,6 +49,11 @@ class BrainParams:
     background_reset_drift: float = 0.10  # m of accumulated correction before asking the LiDAR to relearn
     odom_timeout: float = 0.3        # s
     scan_timeout: float = 1.0
+    use_scan: bool = True            # LiDAR scan for obstacle checks, safety stop and home re-alignment
+    ghost_duration: float = 2.0      # s to keep predicting a threatening ball after it leaves every camera's
+                                     # view (e.g. the robot turned away while dodging) ...
+    ghost_max: float = 8.0           # ... or longer, up to this, while its predicted path has not yet
+                                     # gone past home (a slow ball can take 6 s to arrive)
     tracks_timeout: float = 1.0
     fault_recover: float = 1.0       # s of fresh data before leaving FAULT
     init_settle: float = 1.0         # s of fresh data before capturing home
@@ -120,6 +125,9 @@ class EvaderBrain:
         self.committed = None            # unit vector (odom) of the current dodge's escape direction
         self.episode_start = None        # robot position when the current threat episode began
         self.shield = False              # deflector deployed?
+        self.threat_ids = set()          # tracks that have been a threat
+        self.moving_ids = set()          # tracks that have been seen moving
+        self.ghosts = {}                 # id -> last TrackState of a threat that went out of view
         self.out = BrainOutput()
 
     # ------------------------------------------------------------------ helpers
@@ -134,7 +142,8 @@ class EvaderBrain:
         problems = []
         if inp.pose is None or inp.pose_time is None or inp.now - inp.pose_time > p.odom_timeout:
             problems.append("odom")
-        if inp.scan_base is None or inp.scan_time is None or inp.now - inp.scan_time > p.scan_timeout:
+        if p.use_scan and (inp.scan_base is None or inp.scan_time is None or
+                           inp.now - inp.scan_time > p.scan_timeout):
             problems.append("scan")
         if inp.tracks_time is None or inp.now - inp.tracks_time > p.tracks_timeout:
             problems.append("tracks")
@@ -234,13 +243,15 @@ class EvaderBrain:
         if self.fresh_since is None:
             self.fresh_since = now
 
-        tracks = [t.at(now, self.p.accel_noise) for t in inp.tracks if t.confirmed]
+        tracks = self._with_ghosts([t.at(now, self.p.accel_noise) for t in inp.tracks if t.confirmed], now)
+        if not self.p.use_scan:
+            inp.scan_base = None
         scan_odom = self._scan_odom(inp)
 
         if self.state == "INIT":
             if now - self.fresh_since >= self.p.init_settle:
                 self.home = tuple(inp.pose)
-                self.reference_scan = inp.scan_base.copy()
+                self.reference_scan = None if inp.scan_base is None else inp.scan_base.copy()
                 self.out.events.append("home captured at (%.2f, %.2f, %.0f deg)" %
                                        (self.home[0], self.home[1], math.degrees(self.home[2])))
                 self._set_state("IDLE" if inp.enabled else "DISABLED", now)
@@ -259,6 +270,7 @@ class EvaderBrain:
                     not (t.sources == 2 and t.age < self.p.lidar_only_min_age)]
         threats = [threat.assess(t, inp.pose[:2], self.tp) for t in eligible]
         urgent = threat.most_urgent(threats)
+        self.threat_ids |= {t.track_id for t in threats if t.is_threat}
         self.threat_streak = self.threat_streak + 1 if urgent else 0
         triggered = urgent is not None and self.threat_streak >= self.p.trigger_count
         self.out.threat = urgent or (max(threats, key=lambda t: t.speed) if threats else None)
@@ -378,7 +390,52 @@ class EvaderBrain:
         self.out.state, self.out.plan, self.out.home = self.state, self.plan, self.home
         return self.out
 
+    def _with_ghosts(self, tracks, now):
+        """Add 'ghosts': threatening balls that dropped out of view, predicted forward for a while."""
+        seen = {t.id for t in tracks}
+        for t in tracks:
+            # Once a ball has been seen moving, keep treating it as moving until its estimated speed
+            # really drops. When it leaves the cameras' view the tracker's uncertainty grows and its
+            # own "moving" test fails, which would make the robot ignore a ball still rolling at it.
+            if t.moving:
+                self.moving_ids.add(t.id)
+            elif t.id in self.moving_ids and t.speed >= self.tp.min_speed:
+                t.moving = True
+            else:
+                self.moving_ids.discard(t.id)
+            if t.id in self.threat_ids:
+                self.ghosts[t.id] = t
+        out = list(tracks)
+        for gid, ghost in list(self.ghosts.items()):
+            if gid in seen:
+                continue
+            age = now - ghost.t
+            if age > self.p.ghost_duration and (age > self.p.ghost_max or not self._ghost_still_coming(ghost, now)):
+                del self.ghosts[gid]
+                self.threat_ids.discard(gid)
+                self.moving_ids.discard(gid)
+                continue
+            g = ghost.at(now, self.p.accel_noise)
+            g.moving = True
+            out.append(g)
+        return out
+
+    def _ghost_still_coming(self, ghost, now):
+        """Has the unseen ball's predicted path not yet gone past home (closest approach < 1 s ago)?"""
+        if self.home is None:
+            return False
+        g = ghost.at(now, self.p.accel_noise)
+        v = g.x[2:]
+        speed2 = float(v @ v)
+        if speed2 < 1e-6:
+            return False
+        t_closest = -float((g.x[:2] - np.asarray(self.home[:2])) @ v) / speed2
+        return t_closest > -1.0
+
     def _align(self, inp, now):
+        if inp.scan_base is None or self.reference_scan is None:
+            self._set_state("IDLE", now, "no LiDAR scan: skipping re-alignment")
+            return
         result = icp.align(inp.scan_base, self.reference_scan, iterations=15, max_points=100)
         if result is None or result.inliers < self.p.icp_min_inliers or result.rms > self.p.icp_max_rms:
             self.out.events.append("ICP skipped (%s)" % ("too few points" if result is None else

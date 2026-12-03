@@ -62,6 +62,7 @@ class EvaderBrainNode:
         tp = threat.ThreatParams.from_dict(dict({"robot_radius": model.radius, "ball_radius": ball_radius},
                                                 **rospy.get_param("/evade/threat", {})))
         self.params = brain.BrainParams.from_dict(rospy.get_param("/evade/brain", {}))
+        self.params.use_scan = bool(rospy.get_param("~use_scan", self.params.use_scan))
         self.brain = brain.EvaderBrain(self.params, model,
                                        motion.ControllerGains.from_dict(rospy.get_param("/evade/controller", {})),
                                        tp, planner.PlannerParams.from_dict(rospy.get_param("/evade/planner", {})))
@@ -96,7 +97,10 @@ class EvaderBrainNode:
         self.reset_pub = rospy.Publisher("/evade/reset_background", Empty, queue_size=1)
         self.marker_pub = rospy.Publisher("/evade/plan_markers", MarkerArray, queue_size=1)
         rospy.Subscriber("/odom", Odometry, self.odom_cb, queue_size=1)
-        rospy.Subscriber("/scan", LaserScan, self.scan_cb, queue_size=1, buff_size=2 ** 20)
+        if self.params.use_scan:
+            rospy.Subscriber("/scan", LaserScan, self.scan_cb, queue_size=1, buff_size=2 ** 20)
+        else:
+            rospy.logwarn("evader_brain: use_scan is false: NO obstacle checks, NO safety stop, NO re-alignment")
         rospy.Subscriber("/evade/tracks", BallTrackArray, self.tracks_cb, queue_size=1)
         rospy.Subscriber("/evade/enable", Bool, self.enable_cb, queue_size=1)
         rospy.on_shutdown(self.shutdown)

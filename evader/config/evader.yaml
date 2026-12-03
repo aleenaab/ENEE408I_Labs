@@ -138,6 +138,8 @@ planner:
 brain:
   trigger_count: 2          # consecutive threat cycles (at 20 Hz) before reacting
   lidar_only_min_age: 0.4   # s a LiDAR-only track must exist before it can trigger (filters phantoms)
+  ghost_duration: 2.0       # s a threatening ball that left every camera's view is still predicted ...
+  ghost_max: 8.0            # ... or until its predicted path has gone past home, up to this long
   replan_period: 0.2        # s between checks of the dodge in progress
   commit_tolerance: 0.04    # m of predicted margin loss tolerated before replanning
   reverse_window: 0.08      # m: direction may still flip until the robot has moved this far
