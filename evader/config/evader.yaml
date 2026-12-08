@@ -15,7 +15,8 @@ camera_detector:
     - [170, 100, 50, 179, 255, 255]   # in the robot's (dim) camera image, 2026-12-08
   blur_ksize: 5             # Gaussian blur before HSV (odd, 0 = off)
   morph_ksize: 5            # open/close kernel (odd, 0 = off)
-  min_area_px: 30           # ignore blobs smaller than this (at 320x240 a 0.22 m ball at 4 m is ~170 px)
+  min_area_px: 80           # ignore smaller blobs (a 0.22 m ball at 5 m is still ~100 px at 320x240);
+                            # 30 let a reddish lamp and small red specks through (2026-12-08 snapshots)
   min_fill_ratio: 0.45      # contour area / enclosing-circle area (circle ~0.9, thin stick ~0.1)
   min_circularity: 0.40     # 4*pi*A/P^2 (circle = 1)
   roi_top_fraction: 0.0     # ignore this fraction of the image from the top (e.g. 0.3 if the ball is always on the floor)
