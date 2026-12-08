@@ -92,6 +92,27 @@ class DetectionTests(unittest.TestCase):
         cand, _, cands = vision.detect_ball(img, self.params)
         self.assertLess(math.hypot(cand.u - u, cand.v - v), 1.5)
 
+    def test_huge_close_ball_is_not_reported_as_a_far_fragment(self):
+        # A ball right in front of the lens: cut off by the frame, split by dark grooves,
+        # with one small round piece. That piece must not be reported as a tiny far ball.
+        img = np.full((H, W, 3), (40, 45, 50), np.uint8)
+        cv2.circle(img, (110, 40), 170, (60, 60, 230), -1)          # pink-red ball, mostly off-frame
+        cv2.line(img, (0, 150), (320, 60), (40, 40, 60), 8)          # groove
+        cv2.line(img, (200, 0), (260, 240), (40, 40, 60), 8)         # groove
+        cand, _, cands = vision.detect_ball(img, vision.DetectorParams())
+        small = [c for c in cands if c.radius < 20]
+        self.assertEqual(small, [])
+        if cand is not None:
+            self.assertGreater(cand.radius, 40)
+
+    def test_small_far_ball_next_to_big_red_object_still_found(self):
+        img = np.full((H, W, 3), (40, 45, 50), np.uint8)
+        cv2.rectangle(img, (0, 0), (120, 240), (60, 60, 230), -1)    # big red wall-sized object, left
+        cv2.circle(img, (250, 160), 12, (0, 0, 210), -1)             # real ball far from it
+        cand, _, _ = vision.detect_ball(img, vision.DetectorParams())
+        self.assertIsNotNone(cand)
+        self.assertAlmostEqual(cand.u, 250, delta=2)
+
     def test_edge_ball_flagged(self):
         img = np.full((H, W, 3), (110, 120, 115), np.uint8)
         cv2.circle(img, (5, 120), 25, (0, 0, 200), -1)

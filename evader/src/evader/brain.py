@@ -234,6 +234,11 @@ class EvaderBrain:
         # ---- sensor health -------------------------------------------------
         if problems:
             self.fresh_since = None
+            if self.state == "INIT":
+                hints = {"odom": "odom (is turtlebot3_robot.launch running?)",
+                         "scan": "LiDAR /scan (turtlebot3_robot.launch, or use_scan:=false)",
+                         "tracks": "/evade/tracks (ball_tracker)"}
+                self.out.events.append("waiting for " + ", ".join(hints[p] for p in problems))
             if self.state not in ("INIT", "FAULT"):
                 self.resume_state = self.state
                 self.executor = None

@@ -11,8 +11,8 @@ camera_detector:
   # OpenCV hue is 0-179 and red wraps around 0, so it needs two bands.
   # Re-tune in the real room with tools/hsv_tuner.py.
   hsv_ranges:
-    - [0, 100, 70, 10, 255, 255]
-    - [170, 100, 70, 179, 255, 255]
+    - [0, 100, 50, 10, 255, 255]      # V lo 50: our ball measured H 177-1, S 207-255, V 60-95
+    - [170, 100, 50, 179, 255, 255]   # in the robot's (dim) camera image, 2026-12-08
   blur_ksize: 5             # Gaussian blur before HSV (odd, 0 = off)
   morph_ksize: 5            # open/close kernel (odd, 0 = off)
   min_area_px: 30           # ignore blobs smaller than this (at 320x240 a 0.22 m ball at 4 m is ~170 px)
