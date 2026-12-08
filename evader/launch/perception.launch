@@ -40,6 +40,7 @@
   <arg name="front_z" default="0.20"/>
   <arg name="front_yaw" default="0.0"/>
   <arg name="front_pitch" default="0.10"/>
+  <arg name="front_roll" default="0.0" doc="1.5708 if the camera is mounted on its side (picture rotated)"/>
 
   <!-- back camera -->
   <arg name="back" default="true"/>
@@ -49,6 +50,7 @@
   <arg name="back_z" default="0.20"/>
   <arg name="back_yaw" default="3.1416"/>
   <arg name="back_pitch" default="0.10"/>
+  <arg name="back_roll" default="0.0"/>
 
   <include if="$(arg bringup)" file="$(find turtlebot3_bringup)/launch/turtlebot3_robot.launch"/>
   <include if="$(arg state_publisher)" file="$(find turtlebot3_bringup)/launch/turtlebot3_remote.launch"/>
@@ -66,6 +68,7 @@
     <arg name="z" value="$(arg front_z)"/>
     <arg name="yaw" value="$(arg front_yaw)"/>
     <arg name="pitch" value="$(arg front_pitch)"/>
+    <arg name="roll" value="$(arg front_roll)"/>
     <arg name="v4l2_controls" value="$(arg v4l2_controls)"/>
     <arg name="calibration" value="$(arg calibration)"/>
   </include>
@@ -78,6 +81,7 @@
     <arg name="z" value="$(arg back_z)"/>
     <arg name="yaw" value="$(arg back_yaw)"/>
     <arg name="pitch" value="$(arg back_pitch)"/>
+    <arg name="roll" value="$(arg back_roll)"/>
     <arg name="v4l2_controls" value="$(arg v4l2_controls)"/>
     <arg name="calibration" value="$(arg calibration)"/>
   </include>

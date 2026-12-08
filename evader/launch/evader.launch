@@ -27,11 +27,15 @@
   <arg name="front_x" default="0.06"/>
   <arg name="front_z" default="0.20"/>
   <arg name="front_pitch" default="0.10"/>
+  <arg name="front_yaw" default="0.0"/>
+  <arg name="front_roll" default="0.0"/>
   <arg name="back" default="true"/>
   <arg name="back_device" default="2"/>
   <arg name="back_x" default="-0.09"/>
   <arg name="back_z" default="0.20"/>
   <arg name="back_pitch" default="0.10"/>
+  <arg name="back_yaw" default="3.1416"/>
+  <arg name="back_roll" default="0.0"/>
 
   <include file="$(find evader)/launch/perception.launch">
     <arg name="bringup" value="$(arg bringup)"/>
@@ -44,11 +48,15 @@
     <arg name="front_x" value="$(arg front_x)"/>
     <arg name="front_z" value="$(arg front_z)"/>
     <arg name="front_pitch" value="$(arg front_pitch)"/>
+    <arg name="front_yaw" value="$(arg front_yaw)"/>
+    <arg name="front_roll" value="$(arg front_roll)"/>
     <arg name="back" value="$(arg back)"/>
     <arg name="back_device" value="$(arg back_device)"/>
     <arg name="back_x" value="$(arg back_x)"/>
     <arg name="back_z" value="$(arg back_z)"/>
     <arg name="back_pitch" value="$(arg back_pitch)"/>
+    <arg name="back_yaw" value="$(arg back_yaw)"/>
+    <arg name="back_roll" value="$(arg back_roll)"/>
   </include>
 
   <node pkg="evader" type="evader_brain.py" name="evader_brain" output="screen">

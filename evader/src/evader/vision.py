@@ -248,13 +248,21 @@ def _range_from_ground(cand, camera, t_target_optical, noise):
     so it is a good stand-in for the point directly under the ball centre.
     Returns (contact_xy, horizontal_range, sigma) or None.
     """
-    v_bottom = cand.v + corrected_radius(cand, noise)
-    if v_bottom > camera.height - 2.0:
-        return None
     rot, origin = t_target_optical[:3, :3], t_target_optical[:3, 3]
     if origin[2] <= 0.0:
         return None
-    direction = rot @ camera.pixel_to_ray(cand.u, v_bottom)
+    # The ball's lowest point is along "world down" as it appears in the image. For an upright
+    # camera that is straight down the picture; for one mounted on its side it is sideways.
+    down = rot.T @ np.array([0.0, 0.0, -1.0])            # world down in the optical frame
+    d2 = np.array([down[0], down[1]])
+    if np.hypot(*d2) < 1e-6:
+        return None                                      # camera looks straight down
+    d2 /= np.hypot(*d2)
+    r = corrected_radius(cand, noise)
+    u_bottom, v_bottom = cand.u + r * d2[0], cand.v + r * d2[1]
+    if not (1.0 <= u_bottom <= camera.width - 2.0 and 1.0 <= v_bottom <= camera.height - 2.0):
+        return None                                      # lowest point is outside the frame
+    direction = rot @ camera.pixel_to_ray(u_bottom, v_bottom)
     if direction[2] >= -1e-6:
         return None                                  # ray does not point at the floor
     s = -origin[2] / direction[2]

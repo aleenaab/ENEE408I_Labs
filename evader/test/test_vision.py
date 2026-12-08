@@ -146,6 +146,19 @@ class EstimationTests(unittest.TestCase):
                 est = self.check_position(truth, 0.06)
                 self.assertFalse(est.cues_disagree)
 
+    def test_camera_mounted_on_its_side(self):
+        # Front camera rolled 90 deg (picture sideways), as on our robot: both cues must still agree.
+        mount = geometry.camera_mount_transform(0.06, 0.0, 0.20, math.radians(8), math.radians(8), math.pi / 2)
+        for truth in ([1.0, 0.0, 0.11], [2.0, 0.3, 0.11]):
+            with self.subTest(truth=truth):
+                img, _, _ = render_ball(truth, mount=mount)
+                cand, _, _ = vision.detect_ball(img, vision.DetectorParams())
+                est = vision.estimate_position(cand, CAM, mount, BALL_D, self.noise)
+                self.assertIsNotNone(est)
+                self.assertTrue(math.isfinite(est.range_ground))
+                self.assertFalse(est.cues_disagree)
+                self.assertLess(math.hypot(est.position[0] - truth[0], est.position[1] - truth[1]), 0.08)
+
     def test_both_cues_used_and_agree(self):
         est = self.check_position([0.0, 1.5, 0.11], 0.05)
         self.assertTrue(math.isfinite(est.range_size))
