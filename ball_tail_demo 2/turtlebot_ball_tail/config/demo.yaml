@@ -1,0 +1,20 @@
+# Assumptions: TurtleBot3 ROS 1 Noetic, forward-facing USB camera, native odometry
+# and LaserScan whose zero angle points forwards in the robot base frame.
+odom_topic: /odom
+cmd_vel_topic: /cmd_vel
+scan_topic: /scan
+udp_port: 5005
+mouse_port: 5006
+max_linear: 0.05
+max_angular: 0.35
+stop_diameter_ratio: 0.25  # Apparent ball diameter / image width; calibrate in situ.
+min_ball_area: 120.0     # Pixels after resizing to at most 640px width.
+min_circularity: 0.65
+require_scan: true
+front_stop: 0.35         # Metres from laser, not body clearance.
+all_round_stop: 0.22     # Includes rear readings; choose for actual robot footprint.
+min_separation: 0.28     # Robot centres; match firmware MIN_SEPARATION.
+max_mouse_target_error: 0.18
+max_run_seconds: 45.0   # Deliberately short because mouse pose drifts.
+max_path_metres: 2.0
+search_seconds: 20.0

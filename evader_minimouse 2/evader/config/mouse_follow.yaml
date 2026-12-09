@@ -1,0 +1,15 @@
+# Shared frame: mouse at origin; TurtleBot start_gap metres ahead, same heading.
+udp_port: 5005
+mouse_port: 5006
+image_topic: /front/camera/image_raw
+odom_topic: /odom
+scan_topic: /scan
+max_linear: 0.05
+max_angular: 0.35
+require_scan: true
+front_stop: 0.25
+all_round_stop: 0.22
+min_separation: 0.28
+max_mouse_target_error: 0.18
+max_run_seconds: 45.0
+max_path_metres: 2.0

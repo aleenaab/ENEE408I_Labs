@@ -1,0 +1,68 @@
+<?xml version="1.0"?>
+<!--
+  The whole evading robot: front + back cameras, tracker, evader_brain.
+  Run ON THE PI (turtlebot3_robot.launch running, or pass bringup:=true):
+      roslaunch evader evader.launch front_device:=/dev/video0 back_device:=/dev/video2
+
+  The robot starts DISARMED (dry run): it detects, tracks, plans and logs what it WOULD do,
+  but never publishes /cmd_vel. Watch /evade/status, then arm it:
+      rostopic pub -1 /evade/enable std_msgs/Bool true
+  and disarm with ... false. Ctrl+C always stops the robot.
+
+  LiDAR: ball detection is off (lidar:=true to use it). use_scan:=true (default) still uses the
+  LiDAR to stop before hitting things and to re-align at home; use_scan:=false ignores it entirely
+  (no obstacle checks!). Keep the robot still for the first ~2 s while it captures home.
+-->
+<launch>
+  <arg name="bringup" default="false" doc="also start turtlebot3_robot.launch (motors, LiDAR)"/>
+  <arg name="start_enabled" default="false" doc="true = drive immediately (only for tested setups)"/>
+  <arg name="dynamics_file" default="" doc="dynamics_*.yaml from measure_dynamics.py (overrides robot: params)"/>
+  <arg name="use_scan" default="true" doc="LiDAR for obstacle safety + home re-alignment (not ball detection)"/>
+  <arg name="lidar" default="false" doc="LiDAR ball detection"/>
+  <arg name="web_video" default="false"/>
+  <arg name="v4l2_controls" default="exposure_auto_priority=0"/>
+  <arg name="scan_tf" default="true"/>
+  <arg name="front" default="true"/>
+  <arg name="front_device" default="0"/>
+  <arg name="front_x" default="0.06"/>
+  <arg name="front_z" default="0.20"/>
+  <arg name="front_pitch" default="0.10"/>
+  <arg name="front_yaw" default="0.0"/>
+  <arg name="front_roll" default="0.0"/>
+  <arg name="back" default="true"/>
+  <arg name="back_device" default="2"/>
+  <arg name="back_x" default="-0.09"/>
+  <arg name="back_z" default="0.20"/>
+  <arg name="back_pitch" default="0.10"/>
+  <arg name="back_yaw" default="3.1416"/>
+  <arg name="back_roll" default="0.0"/>
+
+  <include file="$(find evader)/launch/perception.launch">
+    <arg name="bringup" value="$(arg bringup)"/>
+    <arg name="web_video" value="$(arg web_video)"/>
+    <arg name="lidar" value="$(arg lidar)"/>
+    <arg name="v4l2_controls" value="$(arg v4l2_controls)"/>
+    <arg name="scan_tf" value="$(arg scan_tf)"/>
+    <arg name="front" value="$(arg front)"/>
+    <arg name="front_device" value="$(arg front_device)"/>
+    <arg name="front_x" value="$(arg front_x)"/>
+    <arg name="front_z" value="$(arg front_z)"/>
+    <arg name="front_pitch" value="$(arg front_pitch)"/>
+    <arg name="front_yaw" value="$(arg front_yaw)"/>
+    <arg name="front_roll" value="$(arg front_roll)"/>
+    <arg name="back" value="$(arg back)"/>
+    <arg name="back_device" value="$(arg back_device)"/>
+    <arg name="back_x" value="$(arg back_x)"/>
+    <arg name="back_z" value="$(arg back_z)"/>
+    <arg name="back_pitch" value="$(arg back_pitch)"/>
+    <arg name="back_yaw" value="$(arg back_yaw)"/>
+    <arg name="back_roll" value="$(arg back_roll)"/>
+  </include>
+
+  <node pkg="evader" type="evader_brain.py" name="evader_brain" output="screen">
+    <param name="start_enabled" value="$(arg start_enabled)"/>
+    <param name="dynamics_file" value="$(arg dynamics_file)"/>
+    <param name="use_scan" value="$(arg use_scan)"/>
+    <param name="rate" value="20.0"/>
+  </node>
+</launch>

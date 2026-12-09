@@ -1,0 +1,11 @@
+<launch>
+  <arg name="mouse_ip" default="192.168.1.60"/>
+  <arg name="image_topic" default="/usb_cam/image_raw"/>
+  <arg name="start_gap" default="0.45"/>
+  <node pkg="turtlebot_ball_tail" type="ball_tail.py" name="ball_tail" output="screen" required="true">
+    <rosparam command="load" file="$(find turtlebot_ball_tail)/config/demo.yaml"/>
+    <param name="mouse_ip" value="$(arg mouse_ip)"/>
+    <param name="image_topic" value="$(arg image_topic)"/>
+    <param name="start_gap" value="$(arg start_gap)"/>
+  </node>
+</launch>
