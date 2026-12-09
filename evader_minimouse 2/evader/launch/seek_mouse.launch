@@ -1,0 +1,31 @@
+<launch>
+  <!-- Place both robots BEFORE launch. Bridge starts disarmed. -->
+  <arg name="mouse_ip"/>
+  <arg name="start_gap" default="0.45"/>
+  <arg name="bringup" default="false"/>
+  <arg name="front_device" default="0"/>
+  <!-- Retain your existing calibrated camera mounting defaults. -->
+  <arg name="front_roll" default="1.5708"/>
+  <arg name="front_yaw" default="0.14"/>
+  <arg name="front_pitch" default="0.14"/>
+  <include file="$(find evader)/launch/seek.launch">
+    <arg name="bringup" value="$(arg bringup)"/>
+    <arg name="front_device" value="$(arg front_device)"/>
+    <arg name="front_roll" value="$(arg front_roll)"/>
+    <arg name="front_yaw" value="$(arg front_yaw)"/>
+    <arg name="front_pitch" value="$(arg front_pitch)"/>
+    <arg name="mouse_follow" value="true"/>
+    <arg name="cmd_vel_topic" value="/mouse_follow/requested_cmd_vel"/>
+    <arg name="start_enabled" value="true"/>
+    <arg name="beep" value="false"/>
+  </include>
+  <!-- Override only this mode, after seek.launch loads its standard YAML. -->
+  <param name="/evade/seeker/approach_speed" value="0.05"/>
+  <param name="/evade/seeker/search_w" value="0.25"/>
+  <param name="/evade/seeker/approach_w_max" value="0.35"/>
+  <node pkg="evader" type="mouse_follow_bridge.py" name="mouse_follow" output="screen" required="true">
+    <rosparam command="load" file="$(find evader)/config/mouse_follow.yaml"/>
+    <param name="mouse_ip" value="$(arg mouse_ip)"/>
+    <param name="start_gap" value="$(arg start_gap)"/>
+  </node>
+</launch>

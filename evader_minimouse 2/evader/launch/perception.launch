@@ -1,0 +1,93 @@
+<?xml version="1.0"?>
+<!--
+  Perception: front + back cameras (each with its own ball detector) + tracker. The robot does NOT move.
+  Run ON THE PI after the TurtleBot is up:
+      roslaunch turtlebot3_bringup turtlebot3_robot.launch      (or pass bringup:=true)
+      roslaunch evader perception.launch front_device:=/dev/video0 back_device:=/dev/video2
+  Find the devices with v4l2-ctl and its list-devices option (see README): each webcam shows two
+  /dev/video nodes; use the FIRST of each.
+  Two identical webcams can swap numbers after a reboot; the names under /dev/v4l/by-path/ are tied
+  to the USB port instead and never swap:  ls -l /dev/v4l/by-path/
+
+  Watch:  rostopic echo /evade/tracks      annotated views: /front/debug_image, /back/debug_image
+
+  LiDAR ball detection is OFF by default (lidar:=true turns it back on). The LiDAR itself still runs
+  (turtlebot3_robot.launch) and the brain still uses it for the obstacle safety stop and for
+  re-aligning at home, unless evader.launch is given use_scan:=false.
+
+  Camera mounts (MEASURE them): x/y/z of the lens from base_footprint (the floor point under the
+  wheel axle centre; x forward, y left, z up), yaw = viewing direction, pitch = downward tilt (rad).
+-->
+<launch>
+  <arg name="bringup" default="false" doc="also start turtlebot3_robot.launch (motors, LiDAR)"/>
+  <arg name="web_video" default="false" doc="start web_video_server on :8080"/>
+  <arg name="scan_tf" default="true"
+       doc="publish the Burger's fixed base_footprint->base_scan transform (no xacro/URDF needed).
+            Set false only if robot_state_publisher (turtlebot3_remote.launch) runs somewhere."/>
+  <arg name="state_publisher" default="false"
+       doc="instead of scan_tf: run turtlebot3_remote.launch (needs ros-noetic-xacro)"/>
+  <arg name="lidar" default="false" doc="LiDAR ball detection (off: cameras only)"/>
+  <arg name="tracker" default="true"/>
+  <arg name="v4l2_controls" default="exposure_auto_priority=0"
+       doc="for both cameras; e.g. exposure_auto=1,exposure_absolute=100 for a short fixed exposure"/>
+  <arg name="calibration" default="$(find evader)/config/camera_intrinsics.yaml"/>
+
+  <!-- front camera -->
+  <arg name="front" default="true"/>
+  <arg name="front_device" default="0"/>
+  <arg name="front_x" default="0.06"/>
+  <arg name="front_y" default="0.0"/>
+  <arg name="front_z" default="0.20"/>
+  <arg name="front_yaw" default="0.0"/>
+  <arg name="front_pitch" default="0.10"/>
+  <arg name="front_roll" default="0.0" doc="1.5708 if the camera is mounted on its side (picture rotated)"/>
+
+  <!-- back camera -->
+  <arg name="back" default="true"/>
+  <arg name="back_device" default="2"/>
+  <arg name="back_x" default="-0.09"/>
+  <arg name="back_y" default="0.0"/>
+  <arg name="back_z" default="0.20"/>
+  <arg name="back_yaw" default="3.1416"/>
+  <arg name="back_pitch" default="0.10"/>
+  <arg name="back_roll" default="0.0"/>
+
+  <include if="$(arg bringup)" file="$(find turtlebot3_bringup)/launch/turtlebot3_robot.launch"/>
+  <include if="$(arg state_publisher)" file="$(find turtlebot3_bringup)/launch/turtlebot3_remote.launch"/>
+  <!-- LiDAR position on a Burger (URDF: base_footprint->base_link z 0.010, base_link->base_scan x -0.032 z 0.172) -->
+  <node if="$(arg scan_tf)" pkg="tf2_ros" type="static_transform_publisher" name="scan_tf"
+        args="-0.032 0 0.182 0 0 0 base_footprint base_scan"/>
+
+  <rosparam command="load" file="$(find evader)/config/evader.yaml" ns="evade"/>
+
+  <include if="$(arg front)" file="$(find evader)/launch/camera.launch">
+    <arg name="name" value="front"/>
+    <arg name="device" value="$(arg front_device)"/>
+    <arg name="x" value="$(arg front_x)"/>
+    <arg name="y" value="$(arg front_y)"/>
+    <arg name="z" value="$(arg front_z)"/>
+    <arg name="yaw" value="$(arg front_yaw)"/>
+    <arg name="pitch" value="$(arg front_pitch)"/>
+    <arg name="roll" value="$(arg front_roll)"/>
+    <arg name="v4l2_controls" value="$(arg v4l2_controls)"/>
+    <arg name="calibration" value="$(arg calibration)"/>
+  </include>
+
+  <include if="$(arg back)" file="$(find evader)/launch/camera.launch">
+    <arg name="name" value="back"/>
+    <arg name="device" value="$(arg back_device)"/>
+    <arg name="x" value="$(arg back_x)"/>
+    <arg name="y" value="$(arg back_y)"/>
+    <arg name="z" value="$(arg back_z)"/>
+    <arg name="yaw" value="$(arg back_yaw)"/>
+    <arg name="pitch" value="$(arg back_pitch)"/>
+    <arg name="roll" value="$(arg back_roll)"/>
+    <arg name="v4l2_controls" value="$(arg v4l2_controls)"/>
+    <arg name="calibration" value="$(arg calibration)"/>
+  </include>
+
+  <node if="$(arg lidar)" pkg="evader" type="lidar_detector.py" name="lidar_detector" output="screen"/>
+  <node if="$(arg tracker)" pkg="evader" type="ball_tracker.py" name="ball_tracker" output="screen"/>
+
+  <node if="$(arg web_video)" pkg="web_video_server" type="web_video_server" name="web_video_server"/>
+</launch>

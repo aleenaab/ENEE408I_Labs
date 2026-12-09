@@ -1,0 +1,163 @@
+UPDATED EVADER + MICROMOUSE FOLLOWER (ROS 1 Noetic)
+
+This is a complete copy of your supplied evader package with opt-in mouse
+following. Your original source folder was not modified. The original standalone
+seek.launch and evader.launch modes remain available. Use seek_mouse.launch for
+this project. Do not run both modes or the earlier ball_tail.py at once.
+
+Included:
+  evader/             Updated catkin package, including your existing code.
+  mouse_follower/     Matching .ino and .h files; unchanged from our earlier package.
+
+CHANGES
+- Added scripts/mouse_follow_bridge.py and src/evader/tail_core.py.
+- Added launch/seek_mouse.launch and config/mouse_follow.yaml.
+- Updated scripts/ball_seeker.py with an opt-in, expiring movement permission gate.
+- Updated launch/seek.launch with optional command remapping and mouse-follow mode.
+- Updated CMakeLists.txt to install the bridge and package.xml for std_srvs.
+- Added three test_mouse_*.py test files.
+
+HOW IT WORKS
+The existing seeker/camera pipeline handles ball detection and movement planning.
+In mouse mode only, seeker commands go to /mouse_follow/requested_cmd_vel. The
+bridge is the ONLY /cmd_vel publisher and forwards commands only after arming,
+frame-reset acknowledgement and freshness checks. It limits all movements,
+including searches/detours, to 0.05 m/s and 0.35 rad/s. It scales linear/angular
+commands together to preserve curvature. Reverse commands stop the run.
+
+The bridge sends the leader position and a waypoint behind its recent path to
+UDP port 5006 and receives the mouse's estimated pose on port 5005. It pauses
+the seeker when the mouse falls behind. Mouse permission expires after 0.3s;
+input timeouts stop the run. The firmware independently stops on command loss.
+
+The bridge starts DISARMED. The seeker's planning starts, but its commands are
+remapped and cannot drive the base until the bridge is armed. Arrival stops both
+robots; this mode does not automatically resume after the ball moves. While held,
+the seeker discards old manoeuvres and watches for current detections, allowing
+repositioning before the next arm. An immediate rearm just after arrival may ask
+you to retry once the seeker has returned to its waiting/search state.
+
+INSTALL ON THE PI
+1. Stop your existing evader/seek launch and any old mouse bridge or ball_tail node.
+2. Back up your existing ~/catkin_ws/src/evader OUTSIDE the catkin src directory.
+   Do not leave two packages named evader anywhere under ~/catkin_ws/src.
+3. Copy the included evader/ directory to ~/catkin_ws/src/evader.
+4. In a Pi terminal:
+
+   source /opt/ros/noetic/setup.bash
+   sudo apt-get install ros-noetic-std-srvs
+   chmod +x ~/catkin_ws/src/evader/scripts/mouse_follow_bridge.py
+   chmod +x ~/catkin_ws/src/evader/scripts/ball_seeker.py
+   cd ~/catkin_ws
+   catkin_make
+   source devel/setup.bash
+
+Your existing working evader dependencies and TurtleBot3 bringup are still
+required. Existing camera calibration and mount defaults are retained, including
+the sideways camera roll in your seek.launch. Do not run a second USB camera
+publisher. Check the existing /front/debug_image to verify detection.
+
+MOUSE SETUP
+Keep mouse_follower.ino and follower_core.h in the same mouse_follower folder.
+Open the .ino in Arduino IDE. Set WIFI_SSID, WIFI_PASS and PI_IP (the machine
+running mouse_follow_bridge.py). Do not commit Wi-Fi credentials to GitHub.
+
+Use the board/revision and port for your Heltec WiFi Kit 32. With CALIBRATED=false,
+the sketch is calibration-only, with no following/telemetry. Serial monitor at
+115200 baud: f=forward 500ms, l=left turn 250ms, s=stop. Verify directions with
+wheels raised. M1 must be left; M2 right. Adjust LEFT_SIGN/RIGHT_SIGN if needed.
+
+On the test floor measure:
+  MPS = forward distance in metres / 0.5
+  MS_PER_90 = 250 * 90 / measured turn angle in degrees
+
+Set these values, then set CALIBRATED=true and upload again. It will print the
+mouse IP. Use that address below; PI_IP in firmware must be the Pi's address.
+If you already use the earlier matching firmware, no protocol update is needed.
+Both devices must be reachable on Wi-Fi. Use IP reservations if possible.
+
+FIRST RUN
+Use an open, clear floor. Place the mouse directly behind the TurtleBot, both
+facing the same direction. Measure between drive-wheel midpoints: default 0.45m.
+Verify the spacing suits your actual robot footprints. The mouse_minimum
+separation is 0.28m in both firmware and ROS; change both if your robots need more.
+
+Keep your usual ROS master and turtlebot3_robot.launch running. In a sourced Pi
+terminal (replace the example mouse IP):
+
+   roslaunch evader seek_mouse.launch mouse_ip:=192.168.1.60 start_gap:=0.45 front_device:=0
+
+If base bringup is NOT already running, you can add bringup:=true. Never start it
+twice. If the camera has been remounted upright and straight, pass the measured
+mount angles, for example front_roll:=0 front_yaw:=0 front_pitch:=0 for a truly
+level, forward-facing mount. Keep your original values if the mounting is unchanged.
+
+Check in separate sourced terminals:
+
+   rostopic echo /mouse_follow/status
+   rostopic echo /mouse/state
+   rostopic info /cmd_vel
+
+Only /mouse_follow should publish /cmd_vel. Stop teleop/nav/other controllers.
+Allow the seeker's 3-second startup delay, then arm:
+
+   rosservice call /mouse_follow/arm "{}"
+
+Stop both robots:
+
+   rosservice call /mouse_follow/stop "{}"
+
+Pausing the seeker also stops the run:
+
+   rostopic pub -1 /seeker/enable std_msgs/Bool false
+
+If you manually paused it, re-enable planning before arming again:
+
+   rostopic pub -1 /seeker/enable std_msgs/Bool true
+
+Always reposition BOTH robots in the specified starting formation before arming
+again. The bridge resets their shared coordinate frame at every arm. Move the
+ball farther away for another approach, or it may immediately report arrival.
+
+SETTINGS / TROUBLESHOOTING
+- Settings for this mode: evader/config/mouse_follow.yaml. Restart after edits.
+- seek_mouse.launch overlays the slower seeker approach/search settings without
+  changing the normal evader.yaml defaults. The bridge also caps every command.
+- Arrival beep is disabled because your code notes it stalls the motor board.
+- Default limits: 45 seconds or 2m path length per run. Stops require rearming.
+- No mouse messages: check CALIBRATED=true, IPs, Wi-Fi and port conflicts on 5005.
+- Reset handshake fails: verify firmware .ino/.h match this package and mouse IP.
+- No movement: read /mouse_follow/status. Camera, odom, scan, seeker heartbeat,
+  command stream and mouse telemetry all must be fresh. Check /seeker/state too.
+- Laser stop too early: front_stop is 0.25m from the laser; all_round_stop is
+  0.22m. These can stop before the seeker's desired ball distance. Adjust for
+  actual geometry/clearance; do not simply disable scans to bypass a fault.
+- The scan gate assumes standard TurtleBot3 scan angle zero points forwards.
+- Camera images are monitored for freshness; ball tracking/loss/search behavior
+  remains the existing seeker's logic, including its remembered-target behavior.
+- Wrong mouse turns/drift: verify left/right wiring and motor calibration.
+
+LIMITATIONS AND TEST RESULTS
+The mouse has no encoders in your supplied hardware code. Its pose is calculated
+from commanded motion, not measured. Slip, stalls, low battery and motor mismatch
+can make it think it followed when it did not. The lag and separation guards also
+use that estimate. This is a short demonstration, not reliable localization.
+
+The bridge's near-obstacle checks stop motion; they do not provide an independent
+planner or sense obstacles at the mouse. A moving target along the leader's path
+reduces corner cutting but does not guarantee an identical wheel track.
+
+Verify the TurtleBot base's independent command timeout with wheels raised before
+floor tests. If the bridge process dies, the base must stop without new commands.
+Keep a physical stop available. No ROS/ESP32 hardware was connected for this work.
+
+Locally verified: 21 new bridge/geometry/seeker-gate tests (14 parameter subtests)
+and all 22 original seeker simulation tests passed. Tests use ROS API stand-ins;
+real ROS topic transport, catkin build, ESP32 board compilation, Wi-Fi and motors
+have NOT been validated on your robots. Existing Arduino controller checks were
+previously compiled and passed; firmware is included unchanged.
+
+To rerun the new tests from the evader directory with Python/numpy/pytest installed:
+   python3 -m pytest test/test_mouse_bridge.py test/test_mouse_geometry.py test/test_mouse_seeker_gate.py -q
+To rerun the original seeker simulation:
+   python3 -m pytest test/test_seeker.py -q
