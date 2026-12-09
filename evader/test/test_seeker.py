@@ -1,0 +1,116 @@
+#!/usr/bin/env python3
+"""Tests for evader.seeker (find the red ball and drive to it) in the simulator. No ROS.
+
+Run:  python3 evader/test/test_seeker.py      (~15 s)
+"""
+import math
+import os
+import sys
+import unittest
+
+import numpy as np
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src"))
+from evader import seeker, sim  # noqa: E402
+
+ROOM = (-2.0, 3.5, -2.0, 2.0)
+
+
+def run(ball, room=ROOM, obstacles=(), duration=60.0, seed=1, use_scan=True, vel=None, params=None, start=(0, 0, 0)):
+    sk = seeker.BallSeeker(params)
+    s = sim.SeekerSim(sk, sim.SimConfig(seed=seed, room=room, obstacles=list(obstacles), camera_yaws=[0.0],
+                                        lidar_ball=False), ball_xy=ball, use_scan=use_scan, start_pose=start)
+    return s.run(duration, ball_velocity_at=vel)
+
+
+class SeekerSimTests(unittest.TestCase):
+    def assert_arrived(self, r):
+        self.assertTrue(r.found, r.events[-10:])
+        self.assertEqual(r.final_state, "ARRIVED", r.states)
+        self.assertLess(r.final_distance, 0.45)            # stopped close ...
+        self.assertGreater(r.min_ball_gap, 0.05)           # ... without touching the ball
+        self.assertLess(abs(r.final_bearing), math.radians(12))   # facing it
+        self.assertGreater(r.min_wall_gap, 0.0)            # never hit anything
+
+    def test_ball_straight_ahead(self):
+        r = run((2.0, 0.0))
+        self.assert_arrived(r)
+        self.assertLess(r.time_to_arrive, 20.0)
+
+    def test_ball_behind_found_by_spinning(self):
+        r = run((-1.5, 0.4))
+        self.assert_arrived(r)
+        self.assertNotIn("SEARCH_MOVE", r.states)
+
+    def test_far_ball_found_by_wandering(self):
+        r = run((5.6, 0.8), room=(-1.0, 7.0, -2.0, 2.0), duration=180.0)
+        self.assert_arrived(r)
+        self.assertIn("SEARCH_MOVE", r.states)
+
+    def test_goes_around_a_box(self):
+        r = run((2.5, 0.0), obstacles=[(1.2, 0.0, 0.35)])
+        self.assert_arrived(r)
+        self.assertIn("DETOUR", r.states)
+
+    def test_follows_a_ball_that_rolls_away(self):
+        r = run((1.5, 0.0), room=(-2.0, 5.0, -2.0, 2.0), duration=50.0,
+                vel=lambda t: (0.12, 0.0) if 20.0 < t < 30.0 else (0.0, 0.0))
+        self.assert_arrived(r)
+        self.assertGreaterEqual(r.states.count("ARRIVED"), 2)
+
+    def test_works_without_lidar(self):
+        self.assert_arrived(run((2.0, 0.5), use_scan=False))
+
+    def test_stays_in_the_search_area(self):
+        r = run((50.0, 50.0), room=(-6.0, 6.0, -6.0, 6.0), duration=120.0)   # no ball to find
+        self.assertFalse(r.found)
+        self.assertLess(r.max_from_start, seeker.SeekerParams().area_radius + 0.5)
+        self.assertGreater(r.min_wall_gap, 0.0)
+
+
+class SeekerUnitTests(unittest.TestCase):
+    def step(self, sk, t, dets=(), pose=(0.0, 0.0, 0.0), enabled=True, pose_time=None):
+        return sk.step(seeker.SeekerInputs(now=t, pose=pose, pose_time=t if pose_time is None else pose_time,
+                                           detections=list(dets), enabled=enabled))
+
+    def test_single_false_detections_are_ignored(self):
+        sk = seeker.BallSeeker()
+        rng = np.random.default_rng(0)
+        for k in range(200):
+            dets = [tuple(rng.uniform([0.5, -1.5], [3.0, 1.5]))] if k % 7 == 0 else []   # random specks
+            out = self.step(sk, 0.05 * k, dets)
+        self.assertEqual(out.state, "SEARCH_SPIN")
+
+    def test_three_hits_confirm_the_ball(self):
+        sk = seeker.BallSeeker()
+        for k in range(4):
+            out = self.step(sk, 0.05 * k, [(1.5, 0.2)])
+        self.assertEqual(out.state, "APPROACH")
+        self.assertAlmostEqual(out.ball_range, math.hypot(1.5, 0.2), delta=0.05)
+
+    def test_paused_never_moves(self):
+        sk = seeker.BallSeeker()
+        for k in range(20):
+            out = self.step(sk, 0.05 * k, [(1.5, 0.0)], enabled=False)
+            self.assertEqual((out.v, out.w), (0.0, 0.0))
+
+    def test_no_odometry_stops(self):
+        sk = seeker.BallSeeker()
+        out = sk.step(seeker.SeekerInputs(now=1.0))
+        self.assertEqual(out.state, "WAITING")
+        self.assertEqual((out.v, out.w), (0.0, 0.0))
+        self.assertTrue(any("odometry" in e for e in out.events))
+
+    def test_lost_far_ball_turns_back_then_searches(self):
+        sk = seeker.BallSeeker()
+        for k in range(4):
+            self.step(sk, 0.05 * k, [(2.0, 1.0)])                       # ball ahead-left, then gone
+        out = self.step(sk, 1.5)
+        self.assertEqual(out.state, "LOST")
+        self.assertGreater(out.w, 0.0)                                  # turning left, toward it
+        out = self.step(sk, 1.5 + sk.p.lost_turn_time + 0.1)
+        self.assertEqual(out.state, "SEARCH_SPIN")
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

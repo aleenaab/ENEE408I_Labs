@@ -124,6 +124,37 @@ Two ~60° webcams cover about 120° of the 360° around the robot. Balls from th
 
 **Losing sight while dodging.** To dodge a ball coming from the front or back, the robot turns. That points both cameras away from the ball. The brain keeps predicting a threatening ball it can no longer see until its path has gone past home (`ghost_duration`, `ghost_max`). It also keeps treating it as moving, so it doesn't drive home into the ball's path.
 
+## Ball seeker: find the red ball and drive to it
+
+A separate behaviour in the same package (`launch/seek.launch`, `scripts/ball_seeker.py`, logic in `src/evader/seeker.py`). It uses only the **front camera**, plus the LiDAR for obstacles:
+
+1. **Search:** it spins in place to look around. If nothing turns up, it drives about 0.8 m toward open space it hasn't searched from yet, and spins again. It stays within 2 m of where it started (`seeker/area_radius`).
+2. **Confirm:** it believes a detection only after the same spot is seen 3 times within 0.6 s, so stray red specks don't send it off.
+3. **Approach:** it turns to face the ball, drives toward it and slows down near it. Up close it uses the LiDAR for the exact distance. It **stops about 15 cm in front of the ball** (`seeker/target_distance` = 0.32 m centre to centre), facing it.
+4. **Obstacles:** if something other than the ball is in the way, it sidesteps toward the open side and looks for the ball again. It never drives into anything the LiDAR sees.
+5. **Lost / moved:** if the ball moves away, it follows. If it loses sight of the ball, it turns toward where the ball was last seen, then searches again.
+
+**Run it** (window 1: `roscore`, window 2: `roslaunch turtlebot3_bringup turtlebot3_robot.launch`):
+```bash
+roslaunch evader seek.launch front_device:=0
+```
+It starts moving **3 s after launch**. Pause or resume it from another window:
+```bash
+rostopic pub -1 /seeker/enable std_msgs/Bool false     # pause (true = resume)
+rostopic echo /seeker/state                            # SEARCH_SPIN, SEARCH_MOVE, APPROACH, DETOUR, ARRIVED, LOST
+rostopic echo /seeker/ball                             # where it thinks the ball is (robot frame)
+```
+Ctrl+C always stops it. The launch defaults match the front camera as mounted on 2026-12-08 (on its side, turned ~8° left, tilted ~8° down). If you remount it upright and facing straight ahead, add `front_roll:=0 front_yaw:=0 front_pitch:=0.1`. `start_enabled:=false` starts it paused. `use_scan:=false` runs without the LiDAR, which means no obstacle avoidance.
+
+**Simulation** (`test/test_seeker.py`, 10 noise seeds per case): it reached the ball and stopped facing it 10/10 times for each of these:
+- ball straight ahead: ~14 s
+- ball behind it: ~14 s
+- ball to the side: ~15 s
+- ball behind a box: ~23 s
+- ball beyond camera range: ~2 min of searching
+
+It never touched the ball or a wall.
+
 ## Install on the Pi (one time)
 
 ```bash
@@ -257,5 +288,6 @@ python3 evader/test/test_lidar.py
 python3 evader/test/test_tracker.py
 python3 evader/test/test_planning.py
 python3 evader/test/test_brain.py          # closed-loop dodges in the simulator, ~5 s
+python3 evader/test/test_seeker.py         # ball seeker in the simulator, ~2 s
 python3 evader/tools/sim_dodge.py --trials 10   # success-rate table, ~1 min
 ```

@@ -154,3 +154,19 @@ brain:
   scan_timeout: 1.0
   tracks_timeout: 1.0
   stop_distance: 0.05       # m: emergency stop if something is this close in the travel direction
+
+# ---------------------------------------------------------------------------
+# Ball seeker (launch/seek.launch): find the red ball with the front camera and drive to it.
+# Tuned in simulation (test/test_seeker.py).
+# ---------------------------------------------------------------------------
+seeker:
+  target_distance: 0.32     # m, ball centre to robot centre when it stops (~15 cm gap)
+  approach_speed: 0.18      # m/s, top speed toward the ball
+  slow_zone: 0.6            # m before the target where it slows down
+  search_w: 1.0             # rad/s while spinning to look around (lower if detections blur)
+  wander_distance: 0.8      # m driven to a new spot when a full spin finds nothing
+  area_radius: 2.0          # m, stays within this of where it started (0 = no limit)
+  confirm_hits: 3           # detections at the same spot needed before it believes it is the ball
+  ball_timeout: 0.8         # s without a detection before the ball counts as lost
+  obstacle_stop: 0.12       # m between the robot's edge and an obstacle ahead -> stop
+  detour_trigger: 0.35      # m: a non-ball obstacle this close ahead starts a detour around it
