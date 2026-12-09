@@ -53,13 +53,15 @@ class SimConfig:
     obstacles: List[tuple] = field(default_factory=list)   # static circles (x, y, r)
     physics_dt: float = 1.0 / 60.0
     brain_rate: float = 20.0
-    camera_yaw: float = math.pi / 2               # sideways stance: camera looks left
+    camera_yaw: float = math.pi / 2               # sideways stance: camera looks left (used if camera_yaws empty)
+    camera_yaws: List[float] = field(default_factory=list)   # several cameras, e.g. [0, pi] = front + back
     camera_hfov_deg: float = 60.0
     camera_range: float = 4.0
     camera_rate: float = 30.0
     camera_rel_noise: float = 0.03                # along line of sight, fraction of range
     camera_tan_noise: float = 0.01                # m across
     camera_latency: float = 0.06
+    lidar_ball: bool = True                       # False = LiDAR does not detect balls (cameras only)
     lidar_rate: float = 5.0
     lidar_range: float = 3.5
     lidar_ball_noise: float = 0.03
@@ -124,11 +126,15 @@ class SimWorld:
         return np.stack([r[ok] * np.cos(rel[ok]), r[ok] * np.sin(rel[ok])], axis=1)
 
     def camera_sees(self, ball):
+        """Number of cameras that see the ball (each gives its own detection)."""
         x, y, yaw = self.robot.pose
         d = ball.p - np.array([x, y])
         rng = float(np.hypot(*d))
-        bearing = wrap_angle(math.atan2(d[1], d[0]) - yaw - self.c.camera_yaw)
-        return rng < self.c.camera_range and abs(bearing) < math.radians(self.c.camera_hfov_deg) / 2
+        if rng >= self.c.camera_range:
+            return 0
+        yaws = self.c.camera_yaws or [self.c.camera_yaw]
+        half = math.radians(self.c.camera_hfov_deg) / 2
+        return sum(1 for cy in yaws if abs(wrap_angle(math.atan2(d[1], d[0]) - yaw - cy)) < half)
 
     def camera_measurement(self, ball, t):
         d = ball.p - np.array(self.robot.pose[:2])
@@ -205,13 +211,14 @@ class SimWorld:
             # --- sensors -> tracker (with latency)
             if k % cam_every == 0:
                 for ball in balls:
-                    if ball.active(t) and self.camera_sees(ball):
-                        m = self.camera_measurement(ball, t)
-                        self.pending.append((t + c.camera_latency, m))
+                    if ball.active(t):
+                        for _ in range(self.camera_sees(ball)):
+                            m = self.camera_measurement(ball, t + 1e-4 * _)
+                            self.pending.append((t + c.camera_latency, m))
             if k % lidar_every == 0:
                 scan_pts, scan_time = self.scan(balls, t), t
                 for ball in balls:
-                    if ball.active(t) and np.hypot(*(ball.p - np.array(self.robot.pose[:2]))) < c.lidar_range:
+                    if c.lidar_ball and ball.active(t) and                             np.hypot(*(ball.p - np.array(self.robot.pose[:2]))) < c.lidar_range:
                         self.pending.append((t + c.lidar_latency, self.lidar_measurement(ball, t)))
             due = [p for p in self.pending if p[0] <= t]
             self.pending = [p for p in self.pending if p[0] > t]
@@ -259,3 +266,116 @@ class SimWorld:
                          home_yaw_error=abs(wrap_angle(self.robot.yaw - home_true[2])),
                          shield_used=shield_used, max_excursion=max_exc,
                          first_move_after_launch=first_move, duration=t - base)
+
+
+# --------------------------------------------------------------------------- #
+# Ball seeker simulation
+# --------------------------------------------------------------------------- #
+@dataclass
+class SeekerResult:
+    found: bool                     # reached ARRIVED at least once
+    time_to_arrive: Optional[float]
+    final_state: str
+    final_distance: float           # m, robot centre to ball centre at the end
+    final_bearing: float            # rad, ball direction relative to the robot heading at the end
+    min_ball_gap: float             # m, closest robot body to ball surface (negative = bumped it)
+    min_wall_gap: float             # m, closest robot body to any wall/obstacle
+    states: List[str]
+    events: List[str]
+    max_from_start: float
+
+
+class SeekerSim:
+    """Robot + front camera (+ LiDAR) + one ball, driven by evader.seeker.BallSeeker."""
+
+    def __init__(self, seeker, config=None, ball_xy=(2.0, 0.0), start_pose=(0.0, 0.0, 0.0), use_scan=True,
+                 camera_min_range=0.3, range_bias=1.0, ball_in_scan=True, false_far_rate=0.0):
+        """Real-camera troubles (seen on the robot, 2026-12-09) can be switched on:
+        camera_min_range: closer than this the camera loses the ball (fills / leaves the frame)
+        range_bias:       camera distance off by this factor (uncalibrated camera / mount)
+        ball_in_scan:     False = the LiDAR cannot see the ball (ball lower than its scan plane)
+        false_far_rate:   chance per frame of a bogus far detection in the ball's direction
+        """
+        self.camera_min_range, self.range_bias = camera_min_range, range_bias
+        self.ball_in_scan, self.false_far_rate = ball_in_scan, false_far_rate
+        self.world = SimWorld(config or SimConfig(camera_yaws=[0.0], lidar_ball=False))
+        self.c = self.world.c
+        self.world.robot = motion.RobotSim(seeker.model, start_pose)
+        self.robot = self.world.robot
+        self.seeker = seeker
+        self.ball = SimBall(ball_xy, (0.0, 0.0), 0.0)
+        self.use_scan = use_scan
+        self.rng = self.world.rng
+
+    def _wall_gap(self):
+        x, y = self.robot.x, self.robot.y
+        xmin, xmax, ymin, ymax = self.c.room
+        gap = min(x - xmin, xmax - x, y - ymin, ymax - y)
+        for cx, cy, cr in self.c.obstacles:
+            gap = min(gap, math.hypot(x - cx, y - cy) - cr)
+        return gap - self.c.contact_radius
+
+    def run(self, duration, enabled=True, ball_velocity_at=None):
+        """ball_velocity_at(t) -> (vx, vy) lets the ball move (e.g. pushed away after arrival)."""
+        c = self.c
+        dt = 1.0 / 60.0
+        yaws = c.camera_yaws or [0.0]
+        half = math.radians(c.camera_hfov_deg) / 2
+        states, events, detections = [], [], []
+        scan_pts = None
+        found_at = None
+        min_ball_gap = min_wall_gap = math.inf
+        start = np.array([self.robot.x, self.robot.y])
+        max_from_start = 0.0
+        out = None
+        t = 0.0
+        for k in range(int(round(duration / dt))):
+            t = k * dt
+            if ball_velocity_at is not None:
+                self.ball.v = np.array(ball_velocity_at(t), dtype=float)
+                self.ball.p += self.ball.v * dt
+            rel = self.ball.p - np.array([self.robot.x, self.robot.y])
+            dist = float(np.hypot(*rel))
+            min_ball_gap = min(min_ball_gap, dist - c.contact_radius - self.ball.radius)
+            min_wall_gap = min(min_wall_gap, self._wall_gap())
+            if k % 4 == 0:                                         # camera, 15 fps
+                bearing = math.atan2(rel[1], rel[0]) - self.robot.yaw
+                seen = any(abs(wrap_angle(bearing - cy)) < half for cy in yaws)
+                if seen and self.camera_min_range < dist < c.camera_range:
+                    u = rel / dist
+                    n = np.array([-u[1], u[0]])
+                    robot_xy = np.array([self.robot.x, self.robot.y])
+                    noisy = robot_xy + rel * self.range_bias + self.rng.normal(0, c.camera_rel_noise * dist) * u + \
+                        self.rng.normal(0, c.camera_tan_noise) * n
+                    if self.false_far_rate and self.rng.random() < self.false_far_rate:
+                        noisy = robot_xy + u * self.rng.uniform(2.5, 5.0)     # same direction, far away
+                    r_odom = noisy - np.array([self.robot.x, self.robot.y])
+                    cy_, sy_ = math.cos(self.robot.yaw), math.sin(self.robot.yaw)
+                    detections.append((cy_ * r_odom[0] + sy_ * r_odom[1], -sy_ * r_odom[0] + cy_ * r_odom[1]))
+            if self.use_scan and k % 6 == 0:                       # LiDAR, 10 Hz
+                scan_pts = self.world.scan([self.ball] if self.ball_in_scan else [], t)
+            if k % 3 == 0:                                         # seeker, 20 Hz
+                inp = seeker_inputs(t, (self.robot.x, self.robot.y, self.robot.yaw), (self.robot.v, self.robot.w),
+                                    scan_pts if self.use_scan else None, detections, enabled)
+                detections = []
+                out = self.seeker.step(inp)
+                self.robot.command(out.v, out.w)
+                events.extend("%.2f %s" % (t, e) for e in out.events)
+                if not states or states[-1] != out.state:
+                    states.append(out.state)
+                if out.state == "ARRIVED" and found_at is None:
+                    found_at = t
+            self.robot.step(dt)
+            max_from_start = max(max_from_start, float(np.hypot(self.robot.x - start[0], self.robot.y - start[1])))
+        rel = self.ball.p - np.array([self.robot.x, self.robot.y])
+        return SeekerResult(found=found_at is not None, time_to_arrive=found_at,
+                            final_state=out.state if out else "?", final_distance=float(np.hypot(*rel)),
+                            final_bearing=wrap_angle(math.atan2(rel[1], rel[0]) - self.robot.yaw),
+                            min_ball_gap=min_ball_gap, min_wall_gap=min_wall_gap, states=states,
+                            events=events, max_from_start=max_from_start)
+
+
+def seeker_inputs(t, pose, vel, scan, detections, enabled):
+    from evader import seeker as _seeker
+    return _seeker.SeekerInputs(now=t, pose=pose, pose_time=t, vel=vel, scan_base=scan,
+                                detections=list(detections), enabled=enabled)

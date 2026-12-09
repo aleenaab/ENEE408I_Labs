@@ -266,10 +266,12 @@ class EscapePlanner:
         return plan.poses[-1, :2] - np.asarray(pose[:2], float)
 
     def _same_way(self, plan, pose, vec):
-        """Plan keeps moving roughly along the committed escape direction (or barely moves)."""
+        """Plan keeps moving along the committed escape direction (within ~60 degrees).
+        Plans that barely move (e.g. "stop") do NOT count: once a dodge has started, standing
+        still is a change of mind, and it would otherwise always win on being quick."""
         d = self.displacement(plan, pose)
         n = float(np.hypot(*d))
-        return n < 0.05 or float(d @ vec) >= 0.5 * n      # within ~60 degrees
+        return n >= 0.05 and float(d @ vec) >= 0.5 * n
 
     def choose(self, plans, pose, prefer_vector=None, allow_reverse=True):
         """Pick a plan. With a committed escape direction (unit vector in odom), stick to it:

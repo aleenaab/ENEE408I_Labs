@@ -1,0 +1,56 @@
+<?xml version="1.0"?>
+<!--
+  Ball seeker: the robot looks for the red ball with its FRONT camera, drives up to it and
+  stops ~15 cm in front of it. If the ball moves, it follows; if it loses it, it searches again.
+
+  Run ON THE PI (turtlebot3_robot.launch running in another window, or pass bringup:=true):
+      roslaunch evader seek.launch front_device:=0
+  The robot starts moving 3 s after launch (start_enabled:=false to start paused).
+  Pause / resume:  rostopic pub -1 /seeker/enable std_msgs/Bool false   (... true)
+  Ctrl+C always stops it.
+
+  Front camera mount (as measured from the 2026-12-08 snapshots: on its side, turned ~8 deg left,
+  tilted ~8 deg down). If you remount it upright and straight, pass front_roll:=0 front_yaw:=0.
+-->
+<launch>
+  <arg name="bringup" default="false" doc="also start turtlebot3_robot.launch (motors, LiDAR)"/>
+  <arg name="start_enabled" default="true" doc="false = start paused"/>
+  <arg name="start_delay" default="3.0" doc="s before the robot starts moving"/>
+  <arg name="use_scan" default="true" doc="LiDAR for obstacle avoidance and the final distance"/>
+  <arg name="scan_tf" default="true"/>
+  <arg name="v4l2_controls" default="exposure_auto_priority=0"/>
+  <arg name="calibration" default="$(find evader)/config/camera_intrinsics.yaml"/>
+  <arg name="front_device" default="0"/>
+  <arg name="front_x" default="0.06"/>
+  <arg name="front_y" default="0.0"/>
+  <arg name="front_z" default="0.20"/>
+  <arg name="front_yaw" default="0.14"/>
+  <arg name="front_pitch" default="0.14"/>
+  <arg name="front_roll" default="1.5708"/>
+
+  <include if="$(arg bringup)" file="$(find turtlebot3_bringup)/launch/turtlebot3_robot.launch"/>
+  <node if="$(arg scan_tf)" pkg="tf2_ros" type="static_transform_publisher" name="scan_tf"
+        args="-0.032 0 0.182 0 0 0 base_footprint base_scan"/>
+
+  <rosparam command="load" file="$(find evader)/config/evader.yaml" ns="evade"/>
+
+  <include file="$(find evader)/launch/camera.launch">
+    <arg name="name" value="front"/>
+    <arg name="device" value="$(arg front_device)"/>
+    <arg name="x" value="$(arg front_x)"/>
+    <arg name="y" value="$(arg front_y)"/>
+    <arg name="z" value="$(arg front_z)"/>
+    <arg name="yaw" value="$(arg front_yaw)"/>
+    <arg name="pitch" value="$(arg front_pitch)"/>
+    <arg name="roll" value="$(arg front_roll)"/>
+    <arg name="v4l2_controls" value="$(arg v4l2_controls)"/>
+    <arg name="calibration" value="$(arg calibration)"/>
+  </include>
+
+  <node pkg="evader" type="ball_seeker.py" name="ball_seeker" output="screen">
+    <param name="start_enabled" value="$(arg start_enabled)"/>
+    <param name="start_delay" value="$(arg start_delay)"/>
+    <param name="use_scan" value="$(arg use_scan)"/>
+    <param name="rate" value="20.0"/>
+  </node>
+</launch>

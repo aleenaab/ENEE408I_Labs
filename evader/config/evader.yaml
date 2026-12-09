@@ -11,11 +11,12 @@ camera_detector:
   # OpenCV hue is 0-179 and red wraps around 0, so it needs two bands.
   # Re-tune in the real room with tools/hsv_tuner.py.
   hsv_ranges:
-    - [0, 100, 70, 10, 255, 255]
-    - [170, 100, 70, 179, 255, 255]
+    - [0, 100, 50, 10, 255, 255]      # V lo 50: our ball measured H 177-1, S 207-255, V 60-95
+    - [170, 100, 50, 179, 255, 255]   # in the robot's (dim) camera image, 2026-12-08
   blur_ksize: 5             # Gaussian blur before HSV (odd, 0 = off)
   morph_ksize: 5            # open/close kernel (odd, 0 = off)
-  min_area_px: 30           # ignore blobs smaller than this (at 320x240 a 0.22 m ball at 4 m is ~170 px)
+  min_area_px: 80           # ignore smaller blobs (a 0.22 m ball at 5 m is still ~100 px at 320x240);
+                            # 30 let a reddish lamp and small red specks through (2026-12-08 snapshots)
   min_fill_ratio: 0.45      # contour area / enclosing-circle area (circle ~0.9, thin stick ~0.1)
   min_circularity: 0.40     # 4*pi*A/P^2 (circle = 1)
   roi_top_fraction: 0.0     # ignore this fraction of the image from the top (e.g. 0.3 if the ball is always on the floor)
@@ -138,6 +139,8 @@ planner:
 brain:
   trigger_count: 2          # consecutive threat cycles (at 20 Hz) before reacting
   lidar_only_min_age: 0.4   # s a LiDAR-only track must exist before it can trigger (filters phantoms)
+  ghost_duration: 2.0       # s a threatening ball that left every camera's view is still predicted ...
+  ghost_max: 8.0            # ... or until its predicted path has gone past home, up to this long
   replan_period: 0.2        # s between checks of the dodge in progress
   commit_tolerance: 0.04    # m of predicted margin loss tolerated before replanning
   reverse_window: 0.08      # m: direction may still flip until the robot has moved this far
@@ -151,3 +154,19 @@ brain:
   scan_timeout: 1.0
   tracks_timeout: 1.0
   stop_distance: 0.05       # m: emergency stop if something is this close in the travel direction
+
+# ---------------------------------------------------------------------------
+# Ball seeker (launch/seek.launch): find the red ball with the front camera and drive to it.
+# Tuned in simulation (test/test_seeker.py).
+# ---------------------------------------------------------------------------
+seeker:
+  target_distance: 0.32     # m, ball centre to robot centre when it stops (~15 cm gap)
+  approach_speed: 0.18      # m/s, top speed toward the ball
+  slow_zone: 0.6            # m before the target where it slows down
+  search_w: 1.0             # rad/s while spinning to look around (lower if detections blur)
+  wander_distance: 0.8      # m driven to a new spot when a full spin finds nothing
+  area_radius: 2.0          # m, stays within this of where it started (0 = no limit)
+  confirm_hits: 3           # detections at the same spot needed before it believes it is the ball
+  ball_timeout: 0.8         # s without a detection before the ball counts as lost
+  obstacle_stop: 0.12       # m between the robot's edge and an obstacle ahead -> stop
+  detour_trigger: 0.35      # m: a non-ball obstacle this close ahead starts a detour around it

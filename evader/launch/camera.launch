@@ -1,0 +1,50 @@
+<?xml version="1.0"?>
+<!--
+  ONE camera: its mount transform, the webcam publisher and its own ball detector, all in
+  namespace $(arg name). Included once per camera by perception.launch.
+    images:      /$(arg name)/camera/image_raw     annotated view: /$(arg name)/debug_image
+    detections:  /evade/cam_det (shared by all cameras; the tracker fuses them)
+
+  Mount, relative to base_footprint (floor point under the wheel axle centre; x forward, y left, z up):
+    x, y, z   lens position (m)     yaw: 0 = looks forward, 3.1416 = looks backward, 1.5708 = left
+    pitch     downward tilt (rad, positive = looking down)
+  device: a /dev/videoN number or, better with two identical webcams, a /dev/v4l/by-path/... name,
+          which stays the same for the same USB port across reboots.
+-->
+<launch>
+  <arg name="name"/>
+  <arg name="device"/>
+  <arg name="x" default="0.0"/>
+  <arg name="y" default="0.0"/>
+  <arg name="z" default="0.20"/>
+  <arg name="yaw" default="0.0"/>
+  <arg name="pitch" default="0.10"/>
+  <arg name="roll" default="0.0"/>
+  <arg name="width" default="320"/>
+  <arg name="height" default="240"/>
+  <arg name="fps" default="30"/>
+  <arg name="v4l2_controls" default="exposure_auto_priority=0"/>
+  <arg name="calibration" default="$(find evader)/config/camera_intrinsics.yaml"/>
+
+  <group ns="$(arg name)">
+    <node pkg="tf2_ros" type="static_transform_publisher" name="mount_tf"
+          args="$(arg x) $(arg y) $(arg z) $(arg yaw) $(arg pitch) $(arg roll) base_footprint $(arg name)_link"/>
+    <node pkg="tf2_ros" type="static_transform_publisher" name="optical_tf"
+          args="0 0 0 -1.5708 0 -1.5708 $(arg name)_link $(arg name)_optical_frame"/>
+
+    <node pkg="evader" type="camera_publisher.py" name="camera_publisher" output="screen">
+      <param name="device" value="$(arg device)"/>
+      <param name="width" value="$(arg width)"/>
+      <param name="height" value="$(arg height)"/>
+      <param name="fps" value="$(arg fps)"/>
+      <param name="v4l2_controls" value="$(arg v4l2_controls)"/>
+      <param name="camera_info_url" value="$(arg calibration)"/>
+      <param name="frame_id" value="$(arg name)_optical_frame"/>
+    </node>
+
+    <node pkg="evader" type="ball_detector.py" name="ball_detector" output="screen">
+      <param name="target_frame" value="base_footprint"/>
+      <param name="debug_topic" value="debug_image"/>
+    </node>
+  </group>
+</launch>

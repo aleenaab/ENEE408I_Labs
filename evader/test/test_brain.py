@@ -84,6 +84,37 @@ class ClosedLoopTests(unittest.TestCase):
         self.assertTrue(any("[dry run] would" in e for e in r.events))
 
 
+    def test_front_and_back_cameras_without_lidar(self):
+        for bearing in (0.0, 180.0, 10.0, 170.0):            # from in front of / behind the robot
+            with self.subTest(bearing=bearing):
+                w = world(8, camera_yaws=[0.0, math.pi], lidar_ball=False, room=(-4, 4, -4, 4))
+                r = w.run([sim.aimed_ball((0, 0), 2.8, bearing, 0.6)], 30.0)
+                self.assertFalse(r.hit, r.events)
+                self.assertEqual(r.final_state, "IDLE")
+                self.assertLess(r.home_error, 0.05)
+
+    def test_runs_without_any_lidar_scan(self):
+        b = brain.EvaderBrain(brain.BrainParams(use_scan=False))
+        w = sim.SimWorld(sim.SimConfig(seed=9, camera_yaws=[0.0, math.pi], lidar_ball=False,
+                                       room=(-4, 4, -4, 4)), b)
+        r = w.run([sim.aimed_ball((0, 0), 2.8, 0.0, 0.6)], 30.0)
+        self.assertFalse(r.hit, r.events)
+        self.assertNotIn("FAULT", r.states)
+        self.assertTrue(any("no LiDAR scan" in e for e in r.events))   # skipped re-alignment
+        self.assertEqual(r.final_state, "IDLE")
+
+    def test_ball_that_leaves_view_is_remembered(self):
+        b = brain.EvaderBrain()
+        b.threat_ids.add(7)
+        t = threat.TrackState(7, np.array([0.0, 1.0, 0.0, -0.8]), np.eye(4) * 1e-3, 10.0)
+        seen = b._with_ghosts([t], 10.0)
+        self.assertEqual(len(seen), 1)
+        later = b._with_ghosts([], 11.0)                 # out of view: still predicted
+        self.assertEqual(len(later), 1)
+        self.assertAlmostEqual(later[0].x[1], 0.2, places=6)
+        self.assertEqual(b._with_ghosts([], 13.5), [])   # forgotten after ghost_duration
+
+
 class FaultTests(unittest.TestCase):
     def inputs(self, now, odom_age=0.0, scan_age=0.0, tracks_age=0.0, enabled=True):
         scan = np.array([[math.cos(a) * 1.5, math.sin(a) * 1.5] for a in np.linspace(0, 2 * math.pi, 90)])

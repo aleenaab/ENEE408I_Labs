@@ -33,6 +33,10 @@ class DetectorParams:
     min_fill_ratio: float = 0.45
     min_circularity: float = 0.40
     roi_top_fraction: float = 0.0
+    # A red blob bigger than this fraction of the image that fails the shape test is a ball right
+    # in front of the lens (cut off by the frame edges). Smaller blobs inside it are pieces of that
+    # same ball (split by its grooves or highlights), not a small far-away ball, so they are dropped.
+    big_blob_fraction: float = 0.08
 
     @classmethod
     def from_dict(cls, values):
@@ -160,6 +164,7 @@ def find_candidates(mask, params):
     # [-2] works with both OpenCV 3 (3 return values) and 4+ (2 return values).
     contours = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)[-2]
     candidates = []
+    big_rejected = []                       # bounding boxes of huge blobs that failed the shape test
     for contour in contours:
         area = cv2.contourArea(contour)
         if area < params.min_area_px:
@@ -171,6 +176,8 @@ def find_candidates(mask, params):
         circularity = 4.0 * math.pi * area / (perimeter * perimeter) if perimeter > 0 else 0.0
         fill = area / (math.pi * radius * radius)
         if fill < params.min_fill_ratio or circularity < params.min_circularity:
+            if area > params.big_blob_fraction * width * height:
+                big_rejected.append(cv2.boundingRect(contour))
             continue
         touches = (u - radius < 1.0 or v - radius < 1.0
                    or u + radius > width - 2.0 or v + radius > height - 2.0)
@@ -179,7 +186,14 @@ def find_candidates(mask, params):
             fill_ratio=float(fill), circularity=float(circularity),
             touches_edge=bool(touches), score=float(area * fill),
         ))
-    candidates.sort(key=lambda c: c.score, reverse=True)
+    if big_rejected:
+        margin = 10
+        candidates = [c for c in candidates
+                      if not any(x - margin <= c.u <= x + w + margin and y - margin <= c.v <= y + h + margin
+                                 for x, y, w, h in big_rejected)]
+    # Prefer blobs fully inside the frame: a whole round blob is far more likely to be the ball than
+    # something large cut off by the edge (a red chair or bag at the side of the view).
+    candidates.sort(key=lambda c: (not c.touches_edge, c.score), reverse=True)
     return candidates
 
 
@@ -234,13 +248,21 @@ def _range_from_ground(cand, camera, t_target_optical, noise):
     so it is a good stand-in for the point directly under the ball centre.
     Returns (contact_xy, horizontal_range, sigma) or None.
     """
-    v_bottom = cand.v + corrected_radius(cand, noise)
-    if v_bottom > camera.height - 2.0:
-        return None
     rot, origin = t_target_optical[:3, :3], t_target_optical[:3, 3]
     if origin[2] <= 0.0:
         return None
-    direction = rot @ camera.pixel_to_ray(cand.u, v_bottom)
+    # The ball's lowest point is along "world down" as it appears in the image. For an upright
+    # camera that is straight down the picture; for one mounted on its side it is sideways.
+    down = rot.T @ np.array([0.0, 0.0, -1.0])            # world down in the optical frame
+    d2 = np.array([down[0], down[1]])
+    if np.hypot(*d2) < 1e-6:
+        return None                                      # camera looks straight down
+    d2 /= np.hypot(*d2)
+    r = corrected_radius(cand, noise)
+    u_bottom, v_bottom = cand.u + r * d2[0], cand.v + r * d2[1]
+    if not (1.0 <= u_bottom <= camera.width - 2.0 and 1.0 <= v_bottom <= camera.height - 2.0):
+        return None                                      # lowest point is outside the frame
+    direction = rot @ camera.pixel_to_ray(u_bottom, v_bottom)
     if direction[2] >= -1e-6:
         return None                                  # ray does not point at the floor
     s = -origin[2] / direction[2]

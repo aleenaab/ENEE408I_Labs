@@ -8,7 +8,7 @@ The design is in `../../Evader_System_Outline.md`. **This covers milestones M0 t
 | Path | What it is |
 |---|---|
 | `scripts/camera_publisher.py` | Webcam → `/camera/image_raw` + `/camera/camera_info`. 320×240 at 30 fps MJPG, 1-frame buffer, optional v4l2 exposure controls |
-| `scripts/ball_detector.py` | Red-ball detector → `/evade/cam_det` (`evader/BallDetection` in `base_footprint`), with annotated `/evade/debug_image` |
+| `scripts/ball_detector.py` | Red-ball detector, one per camera → `/evade/cam_det` (`evader/BallDetection` in `base_footprint`), with annotated `/front/debug_image`, `/back/debug_image` |
 | `src/evader/vision.py` | Detection and 3D ranging logic, no ROS (so it's unit-testable) |
 | `scripts/lidar_detector.py` | Learns the static room from the first scans, then reports new ball-sized objects → `/evade/lidar_det` (same message type, in `odom`) |
 | `scripts/ball_tracker.py` | Kalman tracker fusing both detectors → `/evade/tracks` (`evader/BallTrackArray` in `odom`), plus rviz markers |
@@ -24,7 +24,8 @@ The design is in `../../Evader_System_Outline.md`. **This covers milestones M0 t
 | `src/evader/icp.py` | Scan matching against the home scan, to undo odometry drift |
 | `src/evader/sim.py` | Closed-loop simulator: room, ball, sensors and robot around the real tracker and brain |
 | `msg/EvadeStatus.msg` | What the brain is thinking: state, threat, plan, clearances, home |
-| `launch/perception.launch` | Camera, both detectors, tracker, camera-mount TF. **The robot does not move** |
+| `launch/camera.launch` | One camera: mount TF, webcam publisher and its ball detector, in its own namespace |
+| `launch/perception.launch` | Front + back cameras, tracker (LiDAR ball detection optional). **The robot does not move** |
 | `launch/evader.launch` | Everything: perception + `evader_brain` |
 | `config/evader.yaml` | Every threshold, loaded into `/evade/...` |
 | `config/camera_intrinsics.yaml` | **Placeholder.** Replace it with your calibration |
@@ -92,6 +93,77 @@ The shield deploys on almost every ball the robot can't dodge.
 
 The simulated sensors are idealised: no lighting problems, missed detections or wheel slip. **Real success rates will be lower.** Use the tool to compare settings, not to promise numbers.
 
+## Two cameras: front and back
+
+The robot now uses **two identical webcams**, one looking forward and one looking backward, each with its own detector. Both feed `/evade/cam_det`, and the tracker fuses them into one track per ball. **LiDAR ball detection is off by default** (`lidar:=true` turns it back on). The LiDAR still runs: the brain uses it to stop before hitting something and to re-align at home. `use_scan:=false` ignores it completely, but then there are no obstacle checks.
+
+**Find the two cameras.** Each webcam shows up as two `/dev/video` nodes; use the first of each pair:
+```bash
+v4l2-ctl --list-devices
+ls -l /dev/v4l/by-path/
+```
+Identical webcams can swap numbers after a reboot. The `/dev/v4l/by-path/...-video-index0` names are tied to the USB port and never swap, so use those once you know which port is which. Then launch:
+```bash
+roslaunch evader perception.launch front_device:=/dev/v4l/by-path/<front port>-video-index0 back_device:=/dev/v4l/by-path/<back port>-video-index0
+```
+The defaults are `front_device:=0` and `back_device:=2`. Check that each camera is the one you think: hold the ball in front of the robot and `rostopic echo /evade/cam_det/position` should show **positive x**. Behind the robot it should show negative x.
+
+**Measure each mount** and pass it in: `front_x front_z front_pitch` and `back_x back_z back_pitch`. They're measured from `base_footprint`, the floor point under the wheel axle centre (x forward, z up). The back camera's x is negative.
+
+**What two cameras can and can't see.** In simulation, with no LiDAR ball detection, 40 trials per speed:
+
+| Ball comes from | 0.5 m/s | 0.9 m/s | 1.3 m/s |
+|---|---|---|---|
+| In front (±25°) | 98% | 95% | 80% |
+| Behind (±25°) | 98% | 98% | 75% |
+| The side | **0%** | **0%** | **0%** |
+| Any direction | 35% | 35% | 28% |
+| Any direction, front+back cameras **+ LiDAR** | 100% | 90% | 55% |
+
+Two ~60° webcams cover about 120° of the 360° around the robot. Balls from the sides are never seen without the LiDAR. Wider-angle webcams, a third and fourth camera facing left and right, or LiDAR ball detection as a backup (`lidar:=true`) would close that gap.
+
+**Losing sight while dodging.** To dodge a ball coming from the front or back, the robot turns. That points both cameras away from the ball. The brain keeps predicting a threatening ball it can no longer see until its path has gone past home (`ghost_duration`, `ghost_max`). It also keeps treating it as moving, so it doesn't drive home into the ball's path.
+
+## Ball seeker: find the red ball and drive to it
+
+A separate behaviour in the same package (`launch/seek.launch`, `scripts/ball_seeker.py`, logic in `src/evader/seeker.py`). It uses only the **front camera**, plus the LiDAR for obstacles:
+
+1. **Search:** it spins in place to look around. If nothing turns up, it drives about 0.8 m toward open space it hasn't searched from yet, and spins again. It stays within 2 m of where it started (`seeker/area_radius`).
+2. **Confirm:** it believes a detection only after the same spot is seen 3 times within 0.6 s, so stray red specks don't send it off.
+3. **Approach:** it turns to face the ball, drives toward it and slows down near it. Up close it uses the LiDAR for the exact distance. It **stops about 15 cm in front of the ball** (`seeker/target_distance` = 0.32 m centre to centre), facing it.
+4. **Obstacles:** if something other than the ball is in the way, it sidesteps toward the open side and looks for the ball again. It never drives into anything the LiDAR sees.
+5. **Lost / moved:** if the ball moves away (for more than 1 s), it follows. If it loses sight of the ball far away, it turns toward where the ball was last seen, then searches again.
+6. **Arrival:** it **beeps** (the TurtleBot's built-in buzzer), logs `*** REACHED THE BALL: N cm in front of it ***`, sets `/seeker/arrived` to true, and stays there.
+
+**Robust to an uncalibrated camera** (fixed after the first robot run on 2026-12-09, where it reached the ball and then drove off):
+- Anything the LiDAR sees **in the ball's direction**, at roughly the camera's distance, is treated as the ball and used as the exact distance. A wrong camera distance can no longer make the ball look like an obstacle to detour around.
+- Up close, where the camera can't see the whole ball, it finishes on the ball's remembered position, using the LiDAR when it can see the ball.
+- It ignores other red blobs while it's chasing a ball.
+- Once it arrives, it only leaves if the ball really moved (for 1 s) or the LiDAR shows it gone.
+
+**Run it** (window 1: `roscore`, window 2: `roslaunch turtlebot3_bringup turtlebot3_robot.launch`):
+```bash
+roslaunch evader seek.launch front_device:=0
+```
+It starts moving **3 s after launch**. Pause or resume it from another window:
+```bash
+rostopic pub -1 /seeker/enable std_msgs/Bool false     # pause (true = resume)
+rostopic echo /seeker/state                            # SEARCH_SPIN, SEARCH_MOVE, APPROACH, DETOUR, ARRIVED, LOST
+rostopic echo /seeker/ball                             # where it thinks the ball is (robot frame)
+```
+If it stops noticeably short of the ball, the camera is misjudging distance and the LiDAR can't see the ball. Calibrate the camera (bring-up steps 2 and 5), or lower `seeker/target_distance`.
+
+Ctrl+C always stops it. The launch defaults match the front camera as mounted on 2026-12-08 (on its side, turned ~8° left, tilted ~8° down). If you remount it upright and facing straight ahead, add `front_roll:=0 front_yaw:=0 front_pitch:=0.1`. `start_enabled:=false` starts it paused. `use_scan:=false` runs without the LiDAR, which means no obstacle avoidance.
+
+**Simulation** (`test/test_seeker.py`, 10 noise seeds per case): it reached the ball and stopped facing it 10/10 times for each of these:
+- ball straight ahead: ~14 s
+- ball behind it: ~14 s
+- ball to the side: ~15 s
+- ball behind a box: ~23 s
+- ball beyond camera range: ~2 min of searching
+
+It never touched the ball or a wall.
+
 ## Install on the Pi (one time)
 
 ```bash
@@ -106,13 +178,13 @@ If you copy files from Windows instead of using git, make sure they have LF line
 
 ## Bring-up checklist (do these in order)
 
-**1. Camera works at 30 fps**
+**1. Cameras work**
 ```bash
 v4l2-ctl --list-devices
 v4l2-ctl -d /dev/video0 --list-formats-ext      # confirm MJPG 320x240 @ 30 fps exists
-roslaunch evader perception.launch bringup:=true web_video:=true
+roslaunch evader perception.launch front_device:=0 back_device:=2
 ```
-Look for `camera: 29.x fps (320x240)` and `ball_detector: ... ms/frame` in the log. If the fps is low in a dim room, auto-exposure is lengthening the frames. Fix exposure with, for example,
+For each camera, look for `camera: ... fps (320x240)` and `ball_detector[front]: ...` / `ball_detector[back]: ...` lines in the log. If the fps is low in a dim room, auto-exposure is lengthening the frames. Fix exposure with, for example,
 `v4l2_controls:="exposure_auto=1,exposure_absolute=80"`. Names vary by camera, so check `v4l2-ctl -d /dev/video0 --list-ctrls`.
 
 **2. Calibrate the camera** (this replaces the guessed `f = 554`). Print a checkerboard and run this on the laptop:
@@ -127,11 +199,11 @@ python3 tools/hsv_tuner.py --url "http://ROBOT_IP:8080/stream?topic=/camera/imag
 ```
 Click the ball to print its HSV, then adjust the sliders until only the ball is white in the mask. Put other red things in view and make sure they're rejected. Press `s` and paste the result into `config/evader.yaml`.
 
-**4. Measure the ball and the camera mount.** Set `ball/diameter` in `evader.yaml`. Measure the camera lens position from `base_footprint` (the floor point under the middle of the wheel axle; x forward, y left, z up) and its downward tilt. Pass them as launch args:
+**4. Measure the ball and the camera mounts.** Set `ball/diameter` in `evader.yaml`. Measure each camera lens position from `base_footprint` (the floor point under the middle of the wheel axle; x forward, y left, z up) and its downward tilt. Pass them as launch args:
 ```bash
-roslaunch evader perception.launch mount_x:=0.0 mount_y:=0.05 mount_z:=0.20 mount_yaw:=1.5708 mount_pitch:=0.10
+roslaunch evader perception.launch front_x:=0.06 front_z:=0.20 front_pitch:=0.10 back_x:=-0.09 back_z:=0.20 back_pitch:=0.10
 ```
-For the sideways stance, `mount_yaw` = +1.5708 if the camera looks left and −1.5708 if it looks right. Check by putting the ball on the left of the robot: `rostopic echo /evade/cam_det` should show **positive y**.
+Check: a ball in front of the robot gives **positive x** in `rostopic echo /evade/cam_det/position`, and a ball behind gives negative x.
 
 **5. Calibrate ranging.** Put the ball at 3 or more taped distances between 0.5 and 3.5 m:
 ```bash
@@ -165,7 +237,7 @@ It prints a table and saves `~/evader_logs/dynamics_*.yaml`. Commit that file, t
 
 **9. Dry run.** Start everything. The robot starts **disarmed**: it detects, tracks and plans, but never drives.
 ```bash
-roslaunch evader evader.launch bringup:=true dynamics_file:=~/evader_logs/dynamics_XXXX.yaml
+roslaunch evader evader.launch front_device:=0 back_device:=2
 rostopic echo /evade/status          # on the laptop
 ```
 Keep the area clear and the robot still for the first ~2 s while it learns the LiDAR background and captures home. Roll balls at it. The log should say `[dry run] would dodge: back_0.35 ...`, and in rviz MarkerArray `/evade/plan_markers` shows the planned path and safe spot. Also check that a ball rolled well past the robot, or a red object sitting still, does **not** produce a plan. On the Pi, watch for `control step took ... ms` warnings. The design budget is 50 ms per step.
@@ -201,7 +273,8 @@ Always re-run `python3 tools/sim_dodge.py --set group.key=value` with a change b
 |---|---|---|
 | `/camera/image_raw`, `/camera/camera_info` | sensor_msgs | Stamped at capture |
 | `/evade/cam_det` | evader/BallDetection | Ball center in `base_footprint`, with covariance; stamp = image time |
-| `/evade/debug_image` | sensor_msgs/Image | About 5 Hz, only while subscribed. The old `camera_viewer.py` reads `/evade/detection_image`, so change its URL topic to `/evade/debug_image` |
+| `/front/camera/image_raw`, `/back/camera/image_raw` | sensor_msgs/Image | Each camera's frames |
+| `/front/debug_image`, `/back/debug_image` | sensor_msgs/Image | Annotated view, 15 Hz, only while subscribed |
 | `/scan` | sensor_msgs/LaserScan | From turtlebot3_robot.launch |
 | `/evade/lidar_det` | evader/BallDetection | Ball center in `odom`; stamp = when that beam was measured |
 | `/evade/lidar_background` | nav_msgs/OccupancyGrid | Latched; the learned static room |
@@ -224,5 +297,6 @@ python3 evader/test/test_lidar.py
 python3 evader/test/test_tracker.py
 python3 evader/test/test_planning.py
 python3 evader/test/test_brain.py          # closed-loop dodges in the simulator, ~5 s
+python3 evader/test/test_seeker.py         # ball seeker in the simulator, ~2 s
 python3 evader/tools/sim_dodge.py --trials 10   # success-rate table, ~1 min
 ```
