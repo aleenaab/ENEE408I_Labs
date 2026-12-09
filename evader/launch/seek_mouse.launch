@@ -1,0 +1,46 @@
+<?xml version="1.0"?>
+<!--
+  The TurtleBot seeks the red ball (seek.launch) and the micromouse follows it, gap m behind along
+  its path. The mouse moves when the TurtleBot moves and stops when it stops; the TurtleBot slows
+  down or waits whenever the mouse falls behind or goes quiet.
+
+  BEFORE launching: put the mouse `gap` m (default 0.45, centre to centre) straight behind the
+  TurtleBot, facing the same way, and switch the mouse on (it must say "Connected" on Serial).
+  Run ON THE PI (turtlebot3_robot.launch already running in another window):
+      roslaunch evader seek_mouse.launch
+  The run arms itself as soon as the mouse is heard (auto_arm). Stop both robots:
+      rostopic pub -1 /mouse_follow/stop std_msgs/Empty
+  Re-arm after putting them back in formation:
+      rostopic pub -1 /mouse_follow/arm std_msgs/Empty
+-->
+<launch>
+  <arg name="mouse_ip" default="172.20.10.7" doc="the mouse's IP, or auto (accept the first mouse heard)"/>
+  <arg name="gap" default="0.45" doc="m, TurtleBot centre to mouse centre at the start"/>
+  <arg name="auto_arm" default="true"/>
+  <arg name="bringup" default="false"/>
+  <arg name="front_device" default="0"/>
+  <arg name="front_yaw" default="0.14"/>
+  <arg name="front_pitch" default="0.14"/>
+  <arg name="front_roll" default="1.5708"/>
+  <arg name="beep" default="true"/>
+
+  <include file="$(find evader)/launch/seek.launch">
+    <arg name="bringup" value="$(arg bringup)"/>
+    <arg name="front_device" value="$(arg front_device)"/>
+    <arg name="front_yaw" value="$(arg front_yaw)"/>
+    <arg name="front_pitch" value="$(arg front_pitch)"/>
+    <arg name="front_roll" value="$(arg front_roll)"/>
+    <arg name="beep" value="$(arg beep)"/>
+    <arg name="cmd_vel_topic" value="/mouse_follow/cmd_in"/>
+  </include>
+  <!-- Gentler seeking so the mouse can keep up (mouse_leader also caps the speed). -->
+  <param name="/evade/seeker/approach_speed" value="0.10"/>
+  <param name="/evade/seeker/search_w" value="0.8"/>
+
+  <node pkg="evader" type="mouse_leader.py" name="mouse_follow" output="screen" required="true">
+    <rosparam command="load" file="$(find evader)/config/mouse_follow.yaml"/>
+    <param name="mouse_ip" value="$(arg mouse_ip)"/>
+    <param name="gap" value="$(arg gap)"/>
+    <param name="auto_arm" value="$(arg auto_arm)"/>
+  </node>
+</launch>

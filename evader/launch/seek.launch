@@ -17,6 +17,7 @@
   <arg name="start_enabled" default="true" doc="false = start paused"/>
   <arg name="start_delay" default="3.0" doc="s before the robot starts moving"/>
   <arg name="use_scan" default="true" doc="LiDAR as a bumper only (stops before obstacles); the ball comes from the camera alone"/>
+  <arg name="cmd_vel_topic" default="/cmd_vel" doc="where the seeker sends its driving commands"/>
   <arg name="beep" default="true" doc="beep on arrival (the motor board pauses ~2.5 s while it plays)"/>
   <arg name="scan_tf" default="true"/>
   <arg name="v4l2_controls" default="exposure_auto_priority=0"/>
@@ -49,6 +50,7 @@
   </include>
 
   <node pkg="evader" type="ball_seeker.py" name="ball_seeker" output="screen">
+    <remap from="/cmd_vel" to="$(arg cmd_vel_topic)"/>
     <param name="start_enabled" value="$(arg start_enabled)"/>
     <param name="start_delay" value="$(arg start_delay)"/>
     <param name="use_scan" value="$(arg use_scan)"/>

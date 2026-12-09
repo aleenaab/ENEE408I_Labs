@@ -167,6 +167,53 @@ Ctrl+C always stops it. The launch defaults match the front camera as mounted on
 
 It never touched the ball or a wall. With no ball, or with the ball picked up during the approach, it never said "reached".
 
+## Micromouse follows the TurtleBot
+
+The TurtleBot seeks the ball (above) and the micromouse follows it at a fixed distance. Code: `scripts/mouse_leader.py` (on the Pi), `src/evader/mouse_link.py` (logic, tested in `test/test_mouse_follow.py`), `firmware/mouse_follower/` (the mouse), `launch/seek_mouse.launch`, `config/mouse_follow.yaml`. This replaces the earlier `mouse_bridge.py`, `evader_minimouse 2/` and `ball_tail_demo 2/` versions. Don't run those at the same time, because they all use UDP port 5005.
+
+**How it works.**
+- 20 times a second, the TurtleBot tells the mouse over Wi-Fi (UDP) where the TurtleBot is and where the mouse's **slot** is: the point 0.45 m behind it **along the path it drove**.
+- The mouse drives to its slot and waits there. So it moves when the TurtleBot moves, stops when it stops, and follows its track around corners.
+- Spinning in place or backing up doesn't move the slot, so the mouse never reverses.
+- The TurtleBot keeps the pair together:
+  - It slows down when the mouse is more than 8 cm behind its slot, and waits at 25 cm.
+  - It waits whenever it hasn't heard from the mouse for 0.5 s, for example on a hotspot hiccup. Both continue when packets come back.
+  - After 5 s of silence the run ends, and both robots stop.
+  - It never backs up into the mouse.
+- The TurtleBot is capped at 0.12 m/s in this mode. Keep that below the mouse's top speed.
+
+**The mouse doesn't measure its position.** It has no encoders, so it adds up the wheel speeds it commands. It can't feel slip or a weak motor. In simulation, with the wheels matched to within 1%, it stays 0.36–0.51 m from the TurtleBot (target 0.45), even with 20% of packets lost. With 7% mismatch it ends up over 1 m off within 20 s. **So the calibration below, especially the straight-line trim, is essential.**
+
+**1. Mouse firmware** (Arduino IDE, board: Heltec WiFi Kit 32):
+1. Copy `firmware/mouse_follower/wifi_secrets.example.h` to `wifi_secrets.h` in the same folder, and enter the hotspot name and password. It's git-ignored, so the password never goes to GitHub.
+2. `PI_IP` in `mouse_follower.ino` is the TurtleBot's address, `172.20.10.6`.
+3. Upload with `CALIBRATED = false`. Open Serial Monitor at 115200 and type letters with the mouse on the floor:
+   - `a` / `b`: each wheel alone should drive forward. If one drives backward, set `LEFT_SIGN`/`RIGHT_SIGN` to -1. M1 must be the left wheel.
+   - `1`: drives 1 s at `PWM_SLOW`. Measure the distance in metres and put it in `MPS_SLOW`.
+   - `2`: drives 1 s at `PWM_FAST`. Measure into `MPS_FAST`. **If it curves**, lower the trim of the faster (outside) wheel, for example `RIGHT_TRIM = 0.97` if it curves left. Repeat until it drifts less than about 3 cm sideways.
+   - `l`: spins 1 s. Put the degrees turned into `SPIN_DEG_PER_S`.
+4. Set `CALIBRATED = true` and upload again. Serial should show `Connected. Mouse IP: 172.20.10.7`.
+
+**2. Run** (on the Pi; window 1 `roscore`, window 2 `roslaunch turtlebot3_bringup turtlebot3_robot.launch`):
+1. Put the mouse **0.45 m (centre to centre) straight behind** the TurtleBot, facing the same way, and switch it on.
+2. Run:
+```bash
+roslaunch evader seek_mouse.launch                 # mouse_ip:=auto if the hotspot gave the mouse another IP
+```
+It arms itself as soon as it hears the mouse (`mouse acknowledged the start; following`), and the TurtleBot starts seeking 3 s after launch.
+```bash
+rostopic echo /mouse_follow/status                     # FOLLOWING / WAITING: ... / STOPPED: why
+rostopic echo /mouse_follow/separation                 # estimated distance between them (m)
+rostopic pub -1 /mouse_follow/stop std_msgs/Empty      # stop both
+rostopic pub -1 /mouse_follow/arm std_msgs/Empty       # new run (put them back in formation first)
+```
+If you measured a different starting distance, pass `gap:=0.5`. Other settings are in `config/mouse_follow.yaml`.
+
+**Protocol** (ASCII over UDP; Pi port 5005, mouse port 5006):
+- Pi to mouse: `reset,boot,session`, then `target,boot,session,seq,lx,ly,lyaw,lv,sx,sy,cx,cy` (TurtleBot pose and speed, slot, and the steering point 12 cm further along the path), and `stop,boot`.
+- Mouse to Pi, 20 Hz: `mouse,boot,tseq,session,ack,x,y,yaw,state`.
+- A random boot id and session id stop stale packets from a previous run, or a rebooted mouse, from moving anything.
+
 ## Install on the Pi (one time)
 
 ```bash

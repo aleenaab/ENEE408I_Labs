@@ -1,0 +1,14 @@
+# Micromouse follows the TurtleBot (seek_mouse.launch -> scripts/mouse_leader.py, src/evader/mouse_link.py)
+gap: 0.45             # m, TurtleBot centre to mouse centre when you line them up (measure it)
+lookahead: 0.12       # m past its slot that the mouse steers toward
+min_separation: 0.28  # m: closer and the mouse waits (firmware has the same number)
+lag_ok: 0.08          # m the mouse may trail its slot before the TurtleBot slows down ...
+lag_stop: 0.25        # ... and at this much the TurtleBot waits for it
+max_linear: 0.12      # m/s TurtleBot cap in this mode: keep it BELOW the mouse's MPS_FAST
+max_angular: 1.2      # rad/s
+telemetry_hold: 0.5   # s of silence from the mouse -> the TurtleBot waits
+telemetry_lost: 5.0   # s of silence -> the run ends (the mouse stops itself after 5 s too)
+reset_timeout: 3.0    # s for the mouse to acknowledge the start of a run
+drive_unarmed: false  # true = the TurtleBot drives even with no run armed (no mouse)
+udp_port: 5005        # this Pi listens here
+mouse_port: 5006      # the mouse listens here

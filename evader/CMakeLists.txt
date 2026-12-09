@@ -37,6 +37,7 @@ catkin_install_python(
     scripts/lidar_detector.py
     scripts/ball_tracker.py
     scripts/evader_brain.py
+    scripts/mouse_leader.py
     scripts/ball_seeker.py
     tools/hsv_tuner.py
     tools/measure_dynamics.py

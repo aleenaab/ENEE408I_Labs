@@ -1,2 +1,3 @@
 __pycache__/
 *.pyc
+firmware/mouse_follower/wifi_secrets.h
