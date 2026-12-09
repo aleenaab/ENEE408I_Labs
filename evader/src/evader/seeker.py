@@ -65,7 +65,9 @@ class SeekerParams:
     robot_radius: float = 0.11
     ball_radius: float = 0.11
     lidar_refine: bool = True         # use the LiDAR for the exact final distance to the ball
-    pose_timeout: float = 0.5         # s: older odometry -> stop
+    pose_timeout: float = 0.5         # s: older odometry -> stop and hold our place ...
+    odom_lost_time: float = 5.0       # ... and only after this long start over (WAITING)
+    arrive_facing_deg: float = 20.0   # the ball must be within this of straight ahead to count as reached
 
     @classmethod
     def from_dict(cls, values):
@@ -273,8 +275,16 @@ class BallSeeker:
         p = self.p
         now = inp.now
         if inp.pose is None or inp.pose_time is None or now - inp.pose_time > p.pose_timeout:
-            self.out.events.append("waiting for odometry (is turtlebot3_robot.launch running?)")
-            self._set("WAITING", now, "no odometry")
+            gap = math.inf if inp.pose_time is None else now - inp.pose_time
+            if self.state == "WAITING" or gap > p.odom_lost_time:
+                self.out.events.append("waiting for odometry (is turtlebot3_robot.launch running?)")
+                if self.state != "WAITING":
+                    self._forget_ball()
+                self._set("WAITING", now, "no odometry")
+            else:
+                # A short gap (e.g. ~2.5 s while the motor board plays the arrival beep): stop and
+                # keep our place. Resetting here made it "arrive" again and again at stale spots.
+                self.out.events.append("odometry paused; holding still")
             self.out.state = self.state
             return self.out
         pose = inp.pose
@@ -297,7 +307,8 @@ class BallSeeker:
             rng, brg = math.hypot(bx, by), math.atan2(by, bx)
             # The LiDAR measures the ball exactly (when it is tall enough to be in its scan plane):
             # use it for the distance and keep the ball "in sight" when the camera can't see it.
-            if self.state in ("APPROACH", "ARRIVED", "DETOUR") or now - self.camera_seen < p.ball_timeout:
+            if (self.state in ("APPROACH", "ARRIVED", "DETOUR") or now - self.camera_seen < p.ball_timeout) \
+                    and abs(brg) < math.radians(100):     # the front camera's ball is never behind us
                 lb = self._lidar_ball(inp.scan_base, brg, rng)
                 if lb is not None:
                     rng, brg = lb
@@ -334,7 +345,7 @@ class BallSeeker:
                         w = math.copysign(max(min(p.k_turn * abs(brg), 0.6), p.min_turn), brg)
             if self.state == "APPROACH":
                 if rng <= p.target_distance + p.arrive_tolerance:
-                    self._arrive(now, rng)
+                    w = self._arrive_if_facing(now, rng, brg)
                 else:
                     v, w = self._approach_command(rng, brg, inp.scan_base)
                     self._maybe_detour(now, pose, inp.scan_base, rng, brg)
@@ -344,7 +355,7 @@ class BallSeeker:
             if self.last_range < p.close_range and now - self.ball_seen < p.blind_time:
                 # The camera can't see the whole ball this close: finish on its remembered position.
                 if rng <= p.target_distance + p.arrive_tolerance:
-                    self._arrive(now, rng)
+                    w = self._arrive_if_facing(now, rng, brg)
                 else:
                     v, w = self._approach_command(rng, brg, inp.scan_base)
             else:
@@ -369,6 +380,7 @@ class BallSeeker:
         if self.state == "LOST" and not fresh:
             if now - self.state_since > p.lost_turn_time:
                 self.spin_dir = 1.0 if self.last_bearing >= 0 else -1.0
+                self._forget_ball()                      # a new search starts from scratch
                 self._set("SEARCH_SPIN", now, "searching")
             elif self.ball is not None:
                 err = wrap_angle(math.atan2(self.ball[1] - pose[1], self.ball[0] - pose[0]) - pose[2])
@@ -402,6 +414,21 @@ class BallSeeker:
 
         self.out.v, self.out.w, self.out.state = v, w, self.state
         return self.out
+
+    def _forget_ball(self):
+        """Drop the remembered ball so a stale position can't be "found" again by the LiDAR."""
+        self.ball = None
+        self.ball_seen = self.camera_seen = self.lidar_seen = -math.inf
+        self.lidar_ever = False
+        self.recent = []
+
+    def _arrive_if_facing(self, now, rng, brg):
+        """Close enough: arrive if the ball is in front of us, else turn to face it first."""
+        p = self.p
+        if abs(brg) <= math.radians(p.arrive_facing_deg):
+            self._arrive(now, rng)
+            return 0.0
+        return math.copysign(max(min(p.k_turn * abs(brg), p.approach_w_max), p.min_turn), brg)
 
     def _arrive(self, now, rng):
         self.farther_since = None

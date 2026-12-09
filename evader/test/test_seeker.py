@@ -22,7 +22,9 @@ def run(ball, room=ROOM, obstacles=(), duration=60.0, seed=1, use_scan=True, vel
     s = sim.SeekerSim(sk, sim.SimConfig(seed=seed, room=room, obstacles=list(obstacles), camera_yaws=[0.0],
                                         lidar_ball=False), ball_xy=ball, use_scan=use_scan, start_pose=start,
                       **camera_faults)
-    return s.run(duration, ball_velocity_at=vel)
+    r = s.run(duration, ball_velocity_at=vel)
+    r.beeps = s.beeps
+    return r
 
 
 class SeekerSimTests(unittest.TestCase):
@@ -118,6 +120,30 @@ class RealRobotProblemsTests(unittest.TestCase):
         self.assertTrue(any("REACHED THE BALL" in e for e in arrivals[0]))
 
 
+class BeepStallTests(unittest.TestCase):
+    """2026-12-09 run: the arrival beep froze odometry ~2.5 s; the seeker reset, spun, and
+    "arrived" again and again at stale spots (even with the ball behind it)."""
+
+    def test_beep_stall_does_not_reset_or_repeat(self):
+        r = run((1.8, 0.2), duration=60.0, beep_stall=2.5, range_bias=1.3, camera_min_range=0.7)
+        self.assertEqual(r.final_state, "ARRIVED", r.states)
+        self.assertNotIn("WAITING", r.states[1:])
+        self.assertNotIn("SEARCH_SPIN", r.states[r.states.index("ARRIVED"):])
+        self.assertEqual(r.beeps, 1)
+        self.assertLess(r.final_distance, 0.5)
+
+    def test_long_odometry_loss_does_reset(self):
+        sk = seeker.BallSeeker()
+        for k in range(4):
+            sk.step(seeker.SeekerInputs(now=0.05 * k, pose=(0, 0, 0), pose_time=0.05 * k, detections=[(1.0, 0.0)]))
+        out = sk.step(seeker.SeekerInputs(now=1.0, pose=(0, 0, 0), pose_time=0.2))
+        self.assertEqual(out.state, "APPROACH")                       # short gap: hold
+        self.assertEqual((out.v, out.w), (0.0, 0.0))
+        out = sk.step(seeker.SeekerInputs(now=6.0, pose=(0, 0, 0), pose_time=0.2))
+        self.assertEqual(out.state, "WAITING")                        # 5+ s: start over
+        self.assertIsNone(sk.ball)
+
+
 class SeekerUnitTests(unittest.TestCase):
     def step(self, sk, t, dets=(), pose=(0.0, 0.0, 0.0), enabled=True, pose_time=None):
         return sk.step(seeker.SeekerInputs(now=t, pose=pose, pose_time=t if pose_time is None else pose_time,
@@ -151,6 +177,14 @@ class SeekerUnitTests(unittest.TestCase):
         self.assertEqual((out.v, out.w), (0.0, 0.0))
         self.assertTrue(any("odometry" in e for e in out.events))
 
+    def test_does_not_arrive_at_a_ball_beside_it(self):
+        sk = seeker.BallSeeker()
+        b = (0.33 * math.cos(math.radians(60)), 0.33 * math.sin(math.radians(60)))   # close, 60 deg left
+        for k in range(6):
+            out = self.step(sk, 0.05 * k, [b])
+        self.assertNotEqual(out.state, "ARRIVED")
+        self.assertGreater(out.w, 0.0)                                  # turning to face it first
+
     def test_lost_far_ball_turns_back_then_searches(self):
         sk = seeker.BallSeeker()
         for k in range(4):
@@ -160,6 +194,7 @@ class SeekerUnitTests(unittest.TestCase):
         self.assertGreater(out.w, 0.0)                                  # turning left, toward it
         out = self.step(sk, 1.5 + sk.p.lost_turn_time + 0.1)
         self.assertEqual(out.state, "SEARCH_SPIN")
+        self.assertIsNone(sk.ball)                                      # stale position forgotten
 
 
 if __name__ == "__main__":

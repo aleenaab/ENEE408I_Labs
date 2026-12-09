@@ -289,7 +289,7 @@ class SeekerSim:
     """Robot + front camera (+ LiDAR) + one ball, driven by evader.seeker.BallSeeker."""
 
     def __init__(self, seeker, config=None, ball_xy=(2.0, 0.0), start_pose=(0.0, 0.0, 0.0), use_scan=True,
-                 camera_min_range=0.3, range_bias=1.0, ball_in_scan=True, false_far_rate=0.0):
+                 camera_min_range=0.3, range_bias=1.0, ball_in_scan=True, false_far_rate=0.0, beep_stall=0.0):
         """Real-camera troubles (seen on the robot, 2026-12-09) can be switched on:
         camera_min_range: closer than this the camera loses the ball (fills / leaves the frame)
         range_bias:       camera distance off by this factor (uncalibrated camera / mount)
@@ -298,6 +298,10 @@ class SeekerSim:
         """
         self.camera_min_range, self.range_bias = camera_min_range, range_bias
         self.ball_in_scan, self.false_far_rate = ball_in_scan, false_far_rate
+        # beep_stall: s the robot's odometry freezes after each arrival beep (OpenCR plays it blocking)
+        self.beep_stall, self.beeps = beep_stall, 0
+        self.stall_from = self.stall_until = -1.0
+        self.stall_pose = None
         self.world = SimWorld(config or SimConfig(camera_yaws=[0.0], lidar_ball=False))
         self.c = self.world.c
         self.world.robot = motion.RobotSim(seeker.model, start_pose)
@@ -357,9 +361,16 @@ class SeekerSim:
             if k % 3 == 0:                                         # seeker, 20 Hz
                 inp = seeker_inputs(t, (self.robot.x, self.robot.y, self.robot.yaw), (self.robot.v, self.robot.w),
                                     scan_pts if self.use_scan else None, detections, enabled)
+                if t < self.stall_until:                           # motor board busy beeping: odom frozen
+                    inp.pose, inp.pose_time = self.stall_pose, self.stall_from
                 detections = []
                 out = self.seeker.step(inp)
-                self.robot.command(out.v, out.w)
+                if out.arrived and self.beep_stall > 0:
+                    self.beeps += 1
+                    self.stall_from, self.stall_until = t, t + self.beep_stall
+                    self.stall_pose = inp.pose
+                if t >= self.stall_until:                          # commands are ignored while it beeps
+                    self.robot.command(out.v, out.w)
                 events.extend("%.2f %s" % (t, e) for e in out.events)
                 if not states or states[-1] != out.state:
                     states.append(out.state)

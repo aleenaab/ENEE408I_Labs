@@ -133,7 +133,8 @@ A separate behaviour in the same package (`launch/seek.launch`, `scripts/ball_se
 3. **Approach:** it turns to face the ball, drives toward it and slows down near it. Up close it uses the LiDAR for the exact distance. It **stops about 15 cm in front of the ball** (`seeker/target_distance` = 0.32 m centre to centre), facing it.
 4. **Obstacles:** if something other than the ball is in the way, it sidesteps toward the open side and looks for the ball again. It never drives into anything the LiDAR sees.
 5. **Lost / moved:** if the ball moves away (for more than 1 s), it follows. If it loses sight of the ball far away, it turns toward where the ball was last seen, then searches again.
-6. **Arrival:** it **beeps** (the TurtleBot's built-in buzzer), logs `*** REACHED THE BALL: N cm in front of it ***`, sets `/seeker/arrived` to true, and stays there.
+6. **Arrival:** only when the ball is in front of it (within 20°). It **beeps** (the TurtleBot's built-in buzzer), logs `*** REACHED THE BALL: N cm in front of it ***`, sets `/seeker/arrived` to true, and stays there. The motor board stops sending odometry for ~2.5 s while it beeps; the seeker just holds still through that (`beep:=false` turns the beep off).
+7. **Run `turtlebot3_robot.launch` only once.** A second copy makes ROS shut one of them down ("new node registered with same name"), and the robot loses odometry or the LiDAR.
 
 **Robust to an uncalibrated camera** (fixed after the first robot run on 2026-12-09, where it reached the ball and then drove off):
 - Anything the LiDAR sees **in the ball's direction**, at roughly the camera's distance, is treated as the ball and used as the exact distance. A wrong camera distance can no longer make the ball look like an obstacle to detour around.
