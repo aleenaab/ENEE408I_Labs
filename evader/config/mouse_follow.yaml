@@ -1,8 +1,8 @@
-# Micromouse follows the TurtleBot (seek_mouse.launch -> scripts/mouse_leader.py, src/evader/mouse_link.py)
+# Micromouse replays the TurtleBot's moves (seek_mouse.launch -> scripts/mouse_leader.py, src/evader/mouse_link.py)
 gap: 0.45             # m, TurtleBot centre to mouse centre when you line them up (measure it)
-lookahead: 0.12       # m past its slot that the mouse steers toward
-min_separation: 0.28  # m: closer and the mouse waits (firmware has the same number)
-lag_ok: 0.08          # m the mouse may trail its slot before the TurtleBot slows down ...
+min_separation: 0.25  # m along the track: closer and the mouse waits (firmware has the same number)
+reverse_margin: 0.05  # m: the TurtleBot may only back up while more than min_separation + this behind it
+lag_ok: 0.08          # m the mouse may fall behind before the TurtleBot slows down ...
 lag_stop: 0.25        # ... and at this much the TurtleBot waits for it
 max_linear: 0.12      # m/s TurtleBot cap in this mode: keep it BELOW the mouse's MPS_FAST
 max_angular: 1.2      # rad/s

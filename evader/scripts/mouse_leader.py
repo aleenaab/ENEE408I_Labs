@@ -1,15 +1,15 @@
 #!/usr/bin/env python3
 """TurtleBot side of "the micromouse follows the TurtleBot" (ROS 1). Logic: src/evader/mouse_link.py.
 
-20 times a second it tells the mouse (UDP) where the TurtleBot is and where the mouse's slot is,
-`gap` m behind it along its path, and passes the seeker's driving commands on to the base, slowed
-or held when the mouse falls behind or goes quiet. It is the ONLY /cmd_vel publisher in this mode:
+20 times a second it tells the mouse (UDP) the TurtleBot's moves from its odometry: how far it has
+driven and which way it faces. The mouse replays them `gap` m of travel later. This node also passes
+the seeker's driving commands on to the base, slowed or held when the mouse falls behind or goes quiet. It is the ONLY /cmd_vel publisher in this mode:
 the seeker publishes to /mouse_follow/cmd_in instead (seek_mouse.launch sets that up).
 
 Subscribes:  /mouse_follow/cmd_in (Twist, the seeker's commands), /odom,
              /mouse_follow/arm, /mouse_follow/stop (std_msgs/Empty)
 Publishes:   /cmd_vel, /mouse_follow/status (String, latched), /mouse/pose (PoseStamped, odom frame),
-             /mouse_follow/separation (Float32, m, estimated TurtleBot-to-mouse distance)
+             /mouse_follow/separation (Float32, m, TurtleBot-to-mouse distance along the track)
 UDP:         listens on udp_port (5005) for the mouse's telemetry, sends to mouse_ip:mouse_port (5006)
 
 Start a run (both robots in formation: mouse `gap` m straight behind, same heading):
@@ -27,7 +27,7 @@ from geometry_msgs.msg import PoseStamped, Twist
 from nav_msgs.msg import Odometry
 from std_msgs.msg import Empty, Float32, String
 
-from evader.mouse_link import STATE_NAMES, FollowLink, LinkParams, parse_telemetry, shared_to_odom
+from evader.mouse_link import STATE_NAMES, FollowLink, LinkParams, parse_telemetry, start_to_odom
 
 
 def yaw_of(q):
@@ -157,7 +157,7 @@ class MouseLeaderNode:
             rospy.loginfo("mouse_leader: %s", out.status)
         m = self.link.mouse
         if self.link.armed and m is not None and m.session == self.link.session:
-            x, y, yaw = shared_to_odom((m.x, m.y, m.yaw), self.link.origin, self.link.p.gap)
+            x, y, yaw = start_to_odom((m.x, m.y, m.yaw), self.link.origin, self.link.p.gap)
             ps = PoseStamped()
             ps.header.stamp = rospy.Time.now()
             ps.header.frame_id = self.odom_frame or "odom"
@@ -166,8 +166,9 @@ class MouseLeaderNode:
             self.pose_pub.publish(ps)
             if math.isfinite(out.separation):
                 self.sep_pub.publish(Float32(out.separation))
-            rospy.loginfo_throttle(5.0, "mouse_leader: mouse %s, %.2f m from the TurtleBot, %.0f cm from its spot",
-                                   STATE_NAMES[m.state], out.separation, 100 * out.lag)
+            rospy.loginfo_throttle(5.0, "mouse_leader: TurtleBot drove %.2f m; mouse %s, %.2f m behind it "
+                                   "(%.0f cm behind its place)", out.s - self.link.p.gap, STATE_NAMES[m.state],
+                                   out.separation, 100 * out.lag)
 
     def spin(self):
         while not rospy.is_shutdown():                       # wall clock: keeps the watchdogs honest

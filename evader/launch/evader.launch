@@ -1,8 +1,8 @@
 <?xml version="1.0"?>
 <!--
-  The whole evading robot: front + back cameras, tracker, evader_brain.
+  The whole evading robot: front camera (back:=true adds the rear one), tracker, evader_brain.
   Run ON THE PI (turtlebot3_robot.launch running, or pass bringup:=true):
-      roslaunch evader evader.launch front_device:=/dev/video0 back_device:=/dev/video2
+      roslaunch evader evader.launch front_device:=/dev/video0      (add back:=true back_device:=/dev/video2 for a rear camera)
 
   The robot starts DISARMED (dry run): it detects, tracks, plans and logs what it WOULD do,
   but never publishes /cmd_vel. Watch /evade/status, then arm it:
@@ -29,7 +29,7 @@
   <arg name="front_pitch" default="0.10"/>
   <arg name="front_yaw" default="0.0"/>
   <arg name="front_roll" default="0.0"/>
-  <arg name="back" default="true"/>
+  <arg name="back" default="false" doc="second (rear) camera; the team runs with the front camera only"/>
   <arg name="back_device" default="2"/>
   <arg name="back_x" default="-0.09"/>
   <arg name="back_z" default="0.20"/>

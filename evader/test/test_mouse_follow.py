@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Micromouse-follows-TurtleBot tests (no ROS, no hardware).
 
-Closed loop: the TurtleBot side (evader.mouse_link.FollowLink: trail, packets, leash), a Wi-Fi link
-with latency, random packet loss and outages, and the mouse (MouseFollower, the Python twin of the
-firmware's follower_core.h). The "true" mouse can slip, so its own position estimate drifts as on
+Closed loop: the TurtleBot side (evader.mouse_link.FollowLink: its moves -> packets, leash), a Wi-Fi
+link with latency, random packet loss and outages, and the mouse (MouseFollower, the Python twin of
+the firmware's follower_core.h), which replays the TurtleBot's moves. The "true" mouse can slip, so its own position estimate drifts as on
 the real robot.
 
 Run:  python3 evader/test/test_mouse_follow.py      (~10 s)
@@ -16,8 +16,9 @@ import unittest
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src"))
 from evader import motion  # noqa: E402
-from evader.mouse_link import (FAULT, HOLD, IDLE, FollowLink, LinkParams, MouseCalibration,  # noqa: E402
-                               MouseFollower, Telemetry, Trail, format_target, leash, parse_telemetry)
+from evader.mouse_link import (FAULT, HOLD, IDLE, TOO_CLOSE, FollowLink, LinkParams,  # noqa: E402
+                               MouseCalibration, MouseFollower, Telemetry, format_move, leash,
+                               parse_telemetry)
 
 GAP = 0.45
 
@@ -124,7 +125,7 @@ class FollowingTests(unittest.TestCase):
         lead = [(0.01 * k, 0.0) for k in range(46)] + [l for t, l, m, *_ in s.log]   # incl. mouse start -> TurtleBot start
         worst = max(min(math.hypot(m[0] - p[0], m[1] - p[1]) for p in lead) for t, l, m, *_ in s.log if t > 3)
         self.assertLess(worst, 0.10)                                      # on the TurtleBot's track, no corner cut
-        self.assertGreater(min(s.separations()), 0.28)
+        self.assertGreater(min(s.separations()), 0.25)
         self.assertLess(s.mouse_moved(26.0, 30.0), 0.01)
 
     def test_smooth_arc(self):
@@ -140,7 +141,7 @@ class FollowingTests(unittest.TestCase):
     def test_backing_up_never_makes_the_mouse_reverse_or_collide(self):
         s = PairSim()
         s.run(16.0, schedule((1.0, 0, 0), (6.0, 0.10, 0.0), (8.0, 0.0, 0.0), (12.0, -0.10, 0.0)))
-        self.assertGreater(min(s.separations()), 0.28)
+        self.assertGreater(min(s.separations()), 0.25)
         xs = [m[0] for t, l, m, *_ in s.log if t > 8.0]
         self.assertGreaterEqual(min(xs), xs[0] - 0.01)                    # no reversing
 
@@ -191,72 +192,102 @@ class WifiTests(unittest.TestCase):
 
 
 class UnitTests(unittest.TestCase):
-    def test_trail_slot_is_gap_back_along_the_path(self):
-        tr = Trail(0.5)
-        for k in range(1, 101):                                           # drive 1 m along +x
-            slot = tr.update(0.5 + 0.01 * k, 0.0, 0.0)
-        self.assertAlmostEqual(slot[0], 1.0, delta=0.011)
-        for k in range(1, 31):                                            # then 0.3 m along +y
-            slot = tr.update(1.5, 0.01 * k, math.pi / 2)
-        self.assertAlmostEqual(slot[0], 1.3, delta=0.011)                 # still on the first leg
-        self.assertAlmostEqual(slot[1], 0.0, delta=0.011)
+    @staticmethod
+    def started(gap=0.45):
+        m = MouseFollower(boot=5)
+        m.packet("reset,5,9,%.2f" % gap, 0)
+        return m
 
-    def test_trail_ignores_spins_and_reversing(self):
-        tr = Trail(0.5)
-        before = tr.update(0.5, 0.0, 0.0)
-        for k in range(20):
-            tr.update(0.5 - 0.01 * k, 0.0, 0.0)                           # backing up
-            tr.update(0.5, 0.0, 0.3 * k)                                  # spinning
-        self.assertEqual(tr.slot(), before)
+    def test_mouse_remembers_where_the_turtlebot_turned(self):
+        m = self.started()
+        q = 0
+        for k in range(101):                                              # 0.45 -> 1.45 m facing 0
+            q += 1
+            m.packet(format_move(5, 9, q, 0.45 + 0.01 * k, 0.0, 0.1), q)
+        for k in range(1, 11):                                            # spin in place to 1.5 rad
+            q += 1
+            m.packet(format_move(5, 9, q, 1.45, 0.15 * k, 0.0), q)
+        for k in range(1, 31):                                            # then drive on
+            q += 1
+            m.packet(format_move(5, 9, q, 1.45 + 0.01 * k, 1.5, 0.1), q)
+        self.assertEqual(m.heading_at(1.40), 0.0)
+        self.assertAlmostEqual(m.heading_at(1.46), 1.5)                   # turns at the same spot
+        m.s = 1.0                                                         # it forgets what it has passed
+        self.assertAlmostEqual(m.heading_at(1.0), 0.0)
+        self.assertLess(len(m.path), 100)
+
+    def test_backing_up_undoes_the_remembered_track(self):
+        m = self.started()
+        for k, (s, h) in enumerate([(0.50, 0.0), (0.60, 0.0), (0.70, 0.5), (0.62, 0.5), (0.65, 0.0)], 1):
+            m.packet(format_move(5, 9, k, s, h, 0.0), k)
+        self.assertEqual([round(p[0], 2) for p in m.path], [0.0, 0.5, 0.6, 0.62, 0.65])   # 0.70 forgotten
+        self.assertAlmostEqual(m.heading_at(0.66), 0.0)
 
     def test_leash(self):
         p = LinkParams()
         self.assertEqual(leash(0.1, 0.5, 0.0, 0.45, p)[:2], (0.1, 0.5))
-        v, w, why = leash(0.1, 0.5, 0.3, 0.45, p)
+        v, w, why = leash(0.1, 0.5, 0.3, 0.75, p)
         self.assertEqual((v, w), (0.0, 0.0))
         self.assertIn("waiting", why)
-        self.assertEqual(leash(0.0, 1.0, 0.3, 0.45, p)[:2], (0.0, 1.0))  # spinning in place is fine
-        self.assertEqual(leash(-0.1, 0.0, 0.0, 0.32, p)[0], 0.0)          # no backing into the mouse
+        self.assertEqual(leash(0.0, 1.0, 0.3, 0.75, p)[:2], (0.0, 1.0))  # spinning in place is fine
+        self.assertEqual(leash(-0.1, 0.0, 0.0, 0.28, p)[0], 0.0)          # no backing into the mouse
         self.assertAlmostEqual(leash(0.5, 0.0, 0.0, 0.45, p)[0], p.max_linear)
 
     def test_protocol_round_trip_and_rejections(self):
         m = MouseFollower(boot=5)
-        self.assertTrue(m.packet("reset,5,9", 0))
-        self.assertTrue(m.packet(format_target(5, 9, 1, (0.45, 0.0, 0.0), 0.1, (0.0, 0.0), (0.1, 0.0)), 10))
-        self.assertFalse(m.packet(format_target(5, 9, 1, (0.45, 0.0, 0.0), 0.1, (0.0, 0.0), (0.1, 0.0)), 20))   # old seq
-        self.assertFalse(m.packet(format_target(6, 9, 2, (0.45, 0.0, 0.0), 0.1, (0.0, 0.0), (0.1, 0.0)), 20))   # wrong boot
-        self.assertFalse(m.packet("target,5,9,3,nan,0,0,0,0,0,0,0", 20))
-        m.x = 0.2
-        self.assertTrue(m.packet("reset,5,9", 30))                       # a retry must not zero the pose
-        self.assertEqual(m.x, 0.2)
+        self.assertFalse(m.packet("reset,5,9,5.0", 0))                   # silly gap
+        self.assertTrue(m.packet("reset,5,9,0.45", 0))
+        self.assertTrue(m.packet(format_move(5, 9, 1, 0.45, 0.0, 0.1), 10))
+        self.assertFalse(m.packet(format_move(5, 9, 1, 0.46, 0.0, 0.1), 20))   # old seq
+        self.assertFalse(m.packet(format_move(6, 9, 2, 0.46, 0.0, 0.1), 20))   # wrong boot
+        self.assertFalse(m.packet("move,5,9,3,nan,0,0", 20))
+        self.assertFalse(m.packet("move,5,9,3,0.5,7.0,0", 20))           # heading out of range
+        m.s = 0.2
+        self.assertTrue(m.packet("reset,5,9,0.45", 30))                  # a retry must not zero the mouse
+        self.assertEqual(m.s, 0.2)
         t = parse_telemetry(m.telemetry(3))
-        self.assertEqual((t.boot, t.session, t.ack), (5, 9, 1))
+        self.assertEqual((t.boot, t.session, t.ack, t.s), (5, 9, 1, 0.2))
         self.assertTrue(m.packet("stop,5", 40))
-        self.assertFalse(m.packet("reset,5,9", 50))                      # a finished run can't be restarted
-        for bad in ("mouse,1,2,3", "mouse,0,1,0,0,0,0,0,0", "mouse,1,1,0,0,0,0,0,9", "hello"):
+        self.assertFalse(m.packet("reset,5,9,0.45", 50))                 # a finished run can't be restarted
+        for bad in ("mouse,1,2,3", "mouse,0,1,0,0,0,0,0,0,0", "mouse,1,1,0,0,0,0,0,0,9", "hello"):
             with self.assertRaises(ValueError):
                 parse_telemetry(bad)
 
-    def test_mouse_faults_when_far_from_its_slot(self):
-        m = MouseFollower(boot=5)
-        m.packet("reset,5,9", 0)
-        m.packet(format_target(5, 9, 1, (2.0, 0.0, 0.0), 0.0, (1.5, 0.0), (1.6, 0.0)), 0)
+    def test_mouse_faults_when_far_behind(self):
+        m = self.started()
+        m.packet(format_move(5, 9, 1, 2.0, 0.0, 0.0), 0)
         m.control(5, True)
         self.assertEqual(m.state, FAULT)
         self.assertEqual((m.vl, m.vr), (0.0, 0.0))
 
-    def test_mouse_holds_at_its_slot(self):
-        m = MouseFollower(boot=5)
-        m.packet("reset,5,9", 0)
-        m.packet(format_target(5, 9, 1, (0.45, 0.0, 0.0), 0.0, (0.01, 0.0), (0.13, 0.0)), 0)
+    def test_mouse_waits_in_place_and_when_too_close(self):
+        m = self.started()
+        m.packet(format_move(5, 9, 1, 0.46, 0.0, 0.0), 0)                # TurtleBot stopped 1 cm on
         m.control(5, True)
         self.assertEqual(m.state, HOLD)
+        m.packet(format_move(5, 9, 2, 0.20, 0.0, 0.0), 10)               # it backed right up to the mouse
+        m.control(15, True)
+        self.assertEqual(m.state, TOO_CLOSE)
+        self.assertEqual((m.vl, m.vr), (0.0, 0.0))
 
     def test_link_rejects_stale_telemetry(self):
         link = FollowLink(session_source=lambda: 1)
-        link.on_telemetry(Telemetry(5, 10, 0, 0, 0.0, 0.0, 0.0, IDLE), 1.0)
-        link.on_telemetry(Telemetry(5, 9, 0, 0, 1.0, 0.0, 0.0, IDLE), 1.1)
+        link.on_telemetry(Telemetry(5, 10, 0, 0, 0.0, 0.0, 0.0, 0.0, IDLE), 1.0)
+        link.on_telemetry(Telemetry(5, 9, 0, 0, 1.0, 1.0, 0.0, 0.0, IDLE), 1.1)
         self.assertEqual(link.mouse.tseq, 10)
+
+    def test_link_measures_moves_from_odometry(self):
+        link = FollowLink(LinkParams(gap=0.45), session_source=lambda: 1)
+        link.on_telemetry(Telemetry(5, 1, 0, 0, 0.0, 0.0, 0.0, 0.0, IDLE), 0.0)
+        link.arm(0.0, (2.0, 1.0, math.pi / 2))                           # odom frame: facing +y
+        link.on_telemetry(Telemetry(5, 2, 1, 0, 0.0, 0.0, 0.0, 0.0, HOLD), 0.05)
+        link.tick(0.05, (2.0, 1.0, math.pi / 2), 0.05, 0.0, (0.0, 0.0), 0.05)
+        out = link.tick(0.10, (2.0, 1.1, math.pi / 2 + 0.2), 0.10, 0.1, (0.0, 0.0), 0.10)
+        self.assertAlmostEqual(out.s, 0.55, delta=0.002)                 # gap + 10 cm forward
+        self.assertAlmostEqual(out.h, 0.2)
+        self.assertTrue(out.packets[0].startswith("move,5,1,2,0.5"), out.packets)
+        out = link.tick(0.15, (2.0, 1.05, math.pi / 2 + 0.2), 0.15, -0.1, (0.0, 0.0), 0.15)
+        self.assertAlmostEqual(out.s, 0.50, delta=0.003)                 # backing up counts negative
 
 
 if __name__ == "__main__":

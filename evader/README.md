@@ -25,7 +25,7 @@ The design is in `../../Evader_System_Outline.md`. **This covers milestones M0 t
 | `src/evader/sim.py` | Closed-loop simulator: room, ball, sensors and robot around the real tracker and brain |
 | `msg/EvadeStatus.msg` | What the brain is thinking: state, threat, plan, clearances, home |
 | `launch/camera.launch` | One camera: mount TF, webcam publisher and its ball detector, in its own namespace |
-| `launch/perception.launch` | Front + back cameras, tracker (LiDAR ball detection optional). **The robot does not move** |
+| `launch/perception.launch` | Front camera (back camera optional, `back:=true`), tracker (LiDAR ball detection optional). **The robot does not move** |
 | `launch/evader.launch` | Everything: perception + `evader_brain` |
 | `config/evader.yaml` | Every threshold, loaded into `/evade/...` |
 | `config/camera_intrinsics.yaml` | **Placeholder.** Replace it with your calibration |
@@ -104,9 +104,9 @@ ls -l /dev/v4l/by-path/
 ```
 Identical webcams can swap numbers after a reboot. The `/dev/v4l/by-path/...-video-index0` names are tied to the USB port and never swap, so use those once you know which port is which. Then launch:
 ```bash
-roslaunch evader perception.launch front_device:=/dev/v4l/by-path/<front port>-video-index0 back_device:=/dev/v4l/by-path/<back port>-video-index0
+roslaunch evader perception.launch front_device:=/dev/v4l/by-path/<front port>-video-index0
 ```
-The defaults are `front_device:=0` and `back_device:=2`. Check that each camera is the one you think: hold the ball in front of the robot and `rostopic echo /evade/cam_det/position` should show **positive x**. Behind the robot it should show negative x.
+The team now runs with **only the front camera**, which is the default. A rear camera can be added with `back:=true back_device:=/dev/v4l/by-path/<back port>-video-index0`. The defaults are `front_device:=0` (and `back_device:=2`). Check that each camera is the one you think: hold the ball in front of the robot and `rostopic echo /evade/cam_det/position` should show **positive x**. Behind the robot it should show negative x.
 
 **Measure each mount** and pass it in: `front_x front_z front_pitch` and `back_x back_z back_pitch`. They're measured from `base_footprint`, the floor point under the wheel axle centre (x forward, z up). The back camera's x is negative.
 
@@ -169,20 +169,23 @@ It never touched the ball or a wall. With no ball, or with the ball picked up du
 
 ## Micromouse follows the TurtleBot
 
-The TurtleBot seeks the ball (above) and the micromouse follows it at a fixed distance. Code: `scripts/mouse_leader.py` (on the Pi), `src/evader/mouse_link.py` (logic, tested in `test/test_mouse_follow.py`), `firmware/mouse_follower/` (the mouse), `launch/seek_mouse.launch`, `config/mouse_follow.yaml`. This replaces the earlier `mouse_bridge.py`, `evader_minimouse 2/` and `ball_tail_demo 2/` versions. Don't run those at the same time, because they all use UDP port 5005.
+The TurtleBot seeks the ball with its front camera (above) and the micromouse follows it by **repeating its moves**. Code: `scripts/mouse_leader.py` (on the Pi), `src/evader/mouse_link.py` (logic, tested in `test/test_mouse_follow.py`), `firmware/mouse_follower/` (the mouse), `launch/seek_mouse.launch`, `config/mouse_follow.yaml`. This replaces the earlier `mouse_bridge.py`, `evader_minimouse 2/` and `ball_tail_demo 2/` versions. Don't run those at the same time, because they all use UDP port 5005.
 
 **How it works.**
-- 20 times a second, the TurtleBot tells the mouse over Wi-Fi (UDP) where the TurtleBot is and where the mouse's **slot** is: the point 0.45 m behind it **along the path it drove**.
-- The mouse drives to its slot and waits there. So it moves when the TurtleBot moves, stops when it stops, and follows its track around corners.
-- Spinning in place or backing up doesn't move the slot, so the mouse never reverses.
+- 20 times a second, the TurtleBot reads its own odometry and sends the mouse two numbers over Wi-Fi (UDP): **how far it has driven** and **which way it is facing**.
+- The mouse remembers which way the TurtleBot faced at each distance and does the same moves itself 0.45 m of driving later:
+  - When it has driven 1.2 m, it faces the way the TurtleBot faced at 1.2 m.
+  - It drives only until it is 0.45 m (of travel) behind the TurtleBot, so it moves when the TurtleBot moves and stops when it stops.
+  - A spin in place by the TurtleBot is replayed as a spin in place at the same spot, so the mouse turns where the TurtleBot turned and stays on its track.
+  - It never reverses. If the TurtleBot backs up, the mouse waits until it has driven forward again.
 - The TurtleBot keeps the pair together:
-  - It slows down when the mouse is more than 8 cm behind its slot, and waits at 25 cm.
+  - It slows down when the mouse is more than 8 cm behind, and waits at 25 cm.
   - It waits whenever it hasn't heard from the mouse for 0.5 s, for example on a hotspot hiccup. Both continue when packets come back.
   - After 5 s of silence the run ends, and both robots stop.
-  - It never backs up into the mouse.
+  - It never backs up to within 30 cm of the mouse.
 - The TurtleBot is capped at 0.12 m/s in this mode. Keep that below the mouse's top speed.
 
-**The mouse doesn't measure its position.** It has no encoders, so it adds up the wheel speeds it commands. It can't feel slip or a weak motor. In simulation, with the wheels matched to within 1%, it stays 0.36–0.51 m from the TurtleBot (target 0.45), even with 20% of packets lost. With 7% mismatch it ends up over 1 m off within 20 s. **So the calibration below, especially the straight-line trim, is essential.**
+**The mouse doesn't measure its moves.** It has no encoders, so its distance and heading come from the wheel speeds it commands. It can't feel slip or a weak motor. In simulation, with the wheels matched to within 1%, it stays 0.35–0.47 m behind (target 0.45), even with 20% of packets lost. At 3% mismatch it drifts to 0.57 m. At 7% it ends up over 1 m off within 20 s. **So the calibration below, especially the straight-line trim, is essential.**
 
 **1. Mouse firmware** (Arduino IDE, board: Heltec WiFi Kit 32):
 1. Copy `firmware/mouse_follower/wifi_secrets.example.h` to `wifi_secrets.h` in the same folder, and enter the hotspot name and password. It's git-ignored, so the password never goes to GitHub.
@@ -203,15 +206,15 @@ roslaunch evader seek_mouse.launch                 # mouse_ip:=auto if the hotsp
 It arms itself as soon as it hears the mouse (`mouse acknowledged the start; following`), and the TurtleBot starts seeking 3 s after launch.
 ```bash
 rostopic echo /mouse_follow/status                     # FOLLOWING / WAITING: ... / STOPPED: why
-rostopic echo /mouse_follow/separation                 # estimated distance between them (m)
+rostopic echo /mouse_follow/separation                 # distance between them along the track (m)
 rostopic pub -1 /mouse_follow/stop std_msgs/Empty      # stop both
 rostopic pub -1 /mouse_follow/arm std_msgs/Empty       # new run (put them back in formation first)
 ```
 If you measured a different starting distance, pass `gap:=0.5`. Other settings are in `config/mouse_follow.yaml`.
 
 **Protocol** (ASCII over UDP; Pi port 5005, mouse port 5006):
-- Pi to mouse: `reset,boot,session`, then `target,boot,session,seq,lx,ly,lyaw,lv,sx,sy,cx,cy` (TurtleBot pose and speed, slot, and the steering point 12 cm further along the path), and `stop,boot`.
-- Mouse to Pi, 20 Hz: `mouse,boot,tseq,session,ack,x,y,yaw,state`.
+- Pi to mouse: `reset,boot,session,gap`, then `move,boot,session,seq,s,h,v` (TurtleBot distance driven plus gap, heading relative to the start, speed), and `stop,boot`.
+- Mouse to Pi, 20 Hz: `mouse,boot,tseq,session,ack,s,x,y,yaw,state` (its own distance, dead-reckoned pose, state).
 - A random boot id and session id stop stale packets from a previous run, or a rebooted mouse, from moving anything.
 
 ## Install on the Pi (one time)
@@ -232,7 +235,7 @@ If you copy files from Windows instead of using git, make sure they have LF line
 ```bash
 v4l2-ctl --list-devices
 v4l2-ctl -d /dev/video0 --list-formats-ext      # confirm MJPG 320x240 @ 30 fps exists
-roslaunch evader perception.launch front_device:=0 back_device:=2
+roslaunch evader perception.launch front_device:=0
 ```
 For each camera, look for `camera: ... fps (320x240)` and `ball_detector[front]: ...` / `ball_detector[back]: ...` lines in the log. If the fps is low in a dim room, auto-exposure is lengthening the frames. Fix exposure with, for example,
 `v4l2_controls:="exposure_auto=1,exposure_absolute=80"`. Names vary by camera, so check `v4l2-ctl -d /dev/video0 --list-ctrls`.
@@ -287,7 +290,7 @@ It prints a table and saves `~/evader_logs/dynamics_*.yaml`. Commit that file, t
 
 **9. Dry run.** Start everything. The robot starts **disarmed**: it detects, tracks and plans, but never drives.
 ```bash
-roslaunch evader evader.launch front_device:=0 back_device:=2
+roslaunch evader evader.launch front_device:=0
 rostopic echo /evade/status          # on the laptop
 ```
 Keep the area clear and the robot still for the first ~2 s while it learns the LiDAR background and captures home. Roll balls at it. The log should say `[dry run] would dodge: back_0.35 ...`, and in rviz MarkerArray `/evade/plan_markers` shows the planned path and safe spot. Also check that a ball rolled well past the robot, or a red object sitting still, does **not** produce a plan. On the Pi, watch for `control step took ... ms` warnings. The design budget is 50 ms per step.

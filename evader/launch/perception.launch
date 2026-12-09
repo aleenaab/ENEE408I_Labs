@@ -1,9 +1,10 @@
 <?xml version="1.0"?>
 <!--
-  Perception: front + back cameras (each with its own ball detector) + tracker. The robot does NOT move.
+  Perception: front camera (+ optional back camera with back:=true) + tracker. The robot does NOT move.
   Run ON THE PI after the TurtleBot is up:
       roslaunch turtlebot3_bringup turtlebot3_robot.launch      (or pass bringup:=true)
-      roslaunch evader perception.launch front_device:=/dev/video0 back_device:=/dev/video2
+      roslaunch evader perception.launch front_device:=/dev/video0
+  With a second camera:  back:=true back_device:=/dev/video2
   Find the devices with v4l2-ctl and its list-devices option (see README): each webcam shows two
   /dev/video nodes; use the FIRST of each.
   Two identical webcams can swap numbers after a reboot; the names under /dev/v4l/by-path/ are tied
@@ -43,7 +44,7 @@
   <arg name="front_roll" default="0.0" doc="1.5708 if the camera is mounted on its side (picture rotated)"/>
 
   <!-- back camera -->
-  <arg name="back" default="true"/>
+  <arg name="back" default="false" doc="second (rear) camera; the team runs with the front camera only"/>
   <arg name="back_device" default="2"/>
   <arg name="back_x" default="-0.09"/>
   <arg name="back_y" default="0.0"/>

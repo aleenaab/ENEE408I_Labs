@@ -1,9 +1,9 @@
 // Micromouse that follows the TurtleBot (Heltec WiFi Kit 32 / ESP32, 4-input motor driver).
 //
-// The TurtleBot (mouse_leader.py on its Pi) sends, 20x a second over UDP, where it is and where the
-// mouse's slot is (0.45 m behind it along its path). The mouse drives to the slot and waits there:
-// it moves when the TurtleBot moves and stops when it stops. Its own position is dead-reckoned
-// from the wheel speeds it commands (no encoders), so CALIBRATE IT (below) before following.
+// The TurtleBot (mouse_leader.py on its Pi) sends, 20x a second over UDP, how far it has driven and
+// which way it is facing. The mouse REPLAYS THOSE MOVES 0.45 m of travel later: it turns where the
+// TurtleBot turned, drives when it drives and stops when it stops. Its own distance and heading
+// come from the wheel speeds it commands (no encoders), so CALIBRATE IT (below) before following.
 //
 // Files in this folder: mouse_follower.ino, follower_core.h, wifi_secrets.h (yours; copy
 // wifi_secrets.example.h to wifi_secrets.h and fill it in; it is not committed to GitHub).

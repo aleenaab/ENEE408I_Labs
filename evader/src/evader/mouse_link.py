@@ -1,122 +1,72 @@
-"""Micromouse follows the TurtleBot (no ROS).
+"""Micromouse follows the TurtleBot by REPLAYING ITS MOVES (no ROS).
 
-The TurtleBot tells the mouse, 20 times a second over UDP, where the TurtleBot is and where the
-mouse's SLOT is: the point `gap` metres back along the path the TurtleBot has driven. The mouse
-drives to its slot and waits there, so it
+20 times a second the TurtleBot tells the mouse two numbers from its odometry:
 
-  - moves when the TurtleBot moves and stops when it stops (the slot only moves when it moves),
-  - follows the TurtleBot's path around corners instead of cutting across,
-  - never reverses: if the TurtleBot spins in place or backs up, the slot stays where it is.
+    s  how far it has driven (m) since the run started, plus `gap` (it starts `gap` m ahead)
+    h  which way it is facing now (rad), relative to where it faced at the start
 
-The TurtleBot keeps the pair together: if the mouse falls behind its slot, the TurtleBot slows down
-and then waits for it (the "leash"). It also waits whenever it hasn't heard from the mouse for a
+The mouse remembers the heading the TurtleBot had at each distance, and does the same moves itself
+`gap` metres of travel later: when it has driven d metres it turns to face the way the TurtleBot
+faced at d. So it
+
+  - drives when the TurtleBot drives and stops when it stops (it only goes until it has driven
+    `gap` m less than the TurtleBot),
+  - turns where the TurtleBot turned (a spin in place is replayed as a spin in place, at the same
+    spot), so it follows the same track,
+  - never reverses: if the TurtleBot backs up, the mouse waits until it has driven forward again.
+
+The TurtleBot keeps the pair together (the "leash"): if the mouse falls behind, the TurtleBot
+slows down and then waits for it. It also waits whenever it hasn't heard from the mouse for a
 moment (Wi-Fi hiccup); after `telemetry_lost` seconds of silence the run ends.
 
-Shared frame ("mouse_start"), set when the run is armed: the mouse at (0, 0) facing +x, the
-TurtleBot `gap` metres straight ahead of it, facing the same way. Put them like that before arming.
+Start: put the mouse `gap` m straight behind the TurtleBot, facing the same way, then arm.
 
-The mouse has no encoders: its position is dead-reckoned from the wheel speeds it commands
+The mouse has no encoders: its distance and heading come from the wheel speeds it commands
 (calibrated, not measured). MouseFollower below is a Python twin of the firmware's controller
 (evader/firmware/mouse_follower/follower_core.h) used by the simulation tests: KEEP THEM IN STEP.
 
 UDP protocol (ASCII; TurtleBot port 5005, mouse port 5006):
-  TurtleBot -> mouse   reset,<boot>,<session>                         start a run: zero the pose
-                       target,<boot>,<session>,<seq>,<lx>,<ly>,<lyaw>,<lv>,<sx>,<sy>,<cx>,<cy>
-                                       leader pose + speed, slot, and the "carrot": the point a little
-                                       further along the path that the mouse steers toward
-                       stop,<boot>                                     end the run
-  mouse -> TurtleBot   mouse,<boot>,<tseq>,<session>,<ack seq>,<x>,<y>,<yaw>,<state>   (20 Hz)
+  TurtleBot -> mouse   reset,<boot>,<session>,<gap>                start a run: zero distance and heading
+                       move,<boot>,<session>,<seq>,<s>,<h>,<v>     TurtleBot distance, heading, speed
+                       stop,<boot>                                  end the run
+  mouse -> TurtleBot   mouse,<boot>,<tseq>,<session>,<ack seq>,<s>,<x>,<y>,<yaw>,<state>   (20 Hz)
+                       (s = distance the mouse has driven; x, y, yaw its dead-reckoned pose,
+                        mouse at (0, 0) facing +x at the start)
 """
 import math
-from collections import deque
 from dataclasses import dataclass, field
-from typing import List, Optional, Tuple
+from typing import List
 
 # Mouse states reported in telemetry (same numbers as follower_core.h)
 IDLE, FOLLOW, HOLD, TOO_CLOSE, NO_LINK, FAULT = range(6)
-STATE_NAMES = {IDLE: "idle", FOLLOW: "following", HOLD: "at its slot", TOO_CLOSE: "too close, waiting",
-               NO_LINK: "no packets, stopped", FAULT: "FAULT (lost its slot)"}
+STATE_NAMES = {IDLE: "idle", FOLLOW: "following", HOLD: "waiting in place", TOO_CLOSE: "too close, waiting",
+               NO_LINK: "no packets, stopped", FAULT: "FAULT (fell too far behind)"}
 
 
 def wrap(a):
     return math.atan2(math.sin(a), math.cos(a))
 
 
-# --------------------------------------------------------------------------- frames
-def to_shared(pose, origin, gap):
-    """TurtleBot odom pose -> shared frame. At arming: mouse (0, 0, 0), TurtleBot (gap, 0, 0)."""
-    x, y, yaw = pose
-    ox, oy, oyaw = origin
-    dx, dy = x - ox, y - oy
-    c, s = math.cos(oyaw), math.sin(oyaw)
-    return gap + c * dx + s * dy, -s * dx + c * dy, wrap(yaw - oyaw)
-
-
-def shared_to_odom(pose, origin, gap):
-    """Shared frame pose (x, y, yaw) -> TurtleBot odom frame (to show the mouse in rviz)."""
+def start_to_odom(pose, origin, gap):
+    """Mouse pose in its start frame (mouse at (0, 0) facing +x, TurtleBot at (gap, 0)) -> TurtleBot
+    odom frame, to show the mouse in rviz."""
     sx, sy, syaw = pose
     ox, oy, oyaw = origin
     c, s = math.cos(oyaw), math.sin(oyaw)
     return ox + c * (sx - gap) - s * sy, oy + s * (sx - gap) + c * sy, wrap(syaw + oyaw)
 
 
-# --------------------------------------------------------------------------- trail
-class Trail:
-    """Breadcrumbs of the TurtleBot's path; the mouse's slot is `gap` metres back along it.
-
-    Only forward driving lays breadcrumbs. Spinning in place or backing up leaves the slot where
-    it is, so the mouse never has to reverse or swing around."""
-
-    def __init__(self, gap, spacing=0.01):
-        if not (math.isfinite(gap) and gap > 0):
-            raise ValueError("gap must be positive")
-        self.gap, self.spacing = gap, spacing
-        self.points = deque([(0.0, 0.0, 0.0), (gap, 0.0, gap)])     # (x, y, path length so far)
-
-    @property
-    def length(self):
-        return self.points[-1][2]
-
-    def update(self, x, y, yaw):
-        lx, ly, s = self.points[-1]
-        dx, dy = x - lx, y - ly
-        d = math.hypot(dx, dy)
-        if d >= self.spacing and dx * math.cos(yaw) + dy * math.sin(yaw) > 0.5 * d:   # driving forward
-            self.points.append((x, y, s + d))
-        return self.slot()
-
-    def slot(self):
-        target = self.length - self.gap
-        while len(self.points) > 2 and self.points[1][2] <= target:
-            self.points.popleft()
-        return self.at(target)
-
-    def at(self, s):
-        """Point on the path at path length s (clamped to the stored stretch)."""
-        pts = self.points
-        for (ax, ay, sa), (bx, by, sb) in zip(pts, list(pts)[1:]):
-            if s <= sb or (bx, by, sb) == pts[-1]:
-                f = max(0.0, min(1.0, (s - sa) / (sb - sa))) if sb > sa else 1.0
-                return ax + f * (bx - ax), ay + f * (by - ay)
-        return pts[-1][0], pts[-1][1]
-
-    def carrot(self, lookahead):
-        """The point `lookahead` m further along the path than the slot (the mouse steers at it)."""
-        return self.at(self.length - self.gap + lookahead)
-
-
 # --------------------------------------------------------------------------- protocol
-def format_reset(boot, session):
-    return "reset,%d,%d" % (boot, session)
+def format_reset(boot, session, gap):
+    return "reset,%d,%d,%.3f" % (boot, session, gap)
 
 
 def format_stop(boot):
     return "stop,%d" % boot
 
 
-def format_target(boot, session, seq, leader, leader_v, slot, carrot):
-    return "target,%d,%d,%d,%.4f,%.4f,%.4f,%.3f,%.4f,%.4f,%.4f,%.4f" % (
-        boot, session, seq, leader[0], leader[1], leader[2], leader_v, slot[0], slot[1], carrot[0], carrot[1])
+def format_move(boot, session, seq, s, h, v):
+    return "move,%d,%d,%d,%.4f,%.4f,%.3f" % (boot, session, seq, s, h, v)
 
 
 @dataclass
@@ -125,6 +75,7 @@ class Telemetry:
     tseq: int
     session: int
     ack: int
+    s: float
     x: float
     y: float
     yaw: float
@@ -132,34 +83,33 @@ class Telemetry:
 
 
 def parse_telemetry(data):
-    """mouse,<boot>,<tseq>,<session>,<ack>,<x>,<y>,<yaw>,<state> -> Telemetry (ValueError if bad)."""
+    """mouse,<boot>,<tseq>,<session>,<ack>,<s>,<x>,<y>,<yaw>,<state> -> Telemetry (ValueError if bad)."""
     text = data.decode("ascii") if isinstance(data, (bytes, bytearray)) else data
     f = text.strip().split(",")
-    if len(f) != 9 or f[0] != "mouse":
+    if len(f) != 10 or f[0] != "mouse":
         raise ValueError("not mouse telemetry: %r" % text[:60])
     boot, tseq, session, ack = (int(v) for v in f[1:5])
-    x, y, yaw = (float(v) for v in f[5:8])
-    state = int(f[8])
+    s, x, y, yaw = (float(v) for v in f[5:9])
+    state = int(f[9])
     if boot <= 0 or min(tseq, session, ack) < 0 or max(boot, tseq, session, ack) > 0xffffffff:
         raise ValueError("bad counters")
-    if not all(math.isfinite(v) for v in (x, y, yaw)) or max(abs(x), abs(y)) > 1000 or abs(yaw) > 3.2:
+    if not all(math.isfinite(v) for v in (s, x, y, yaw)) or max(abs(s), abs(x), abs(y)) > 10000 or abs(yaw) > 3.2:
         raise ValueError("bad pose")
     if state not in STATE_NAMES:
         raise ValueError("bad state")
-    return Telemetry(boot, tseq, session, ack, x, y, yaw, state)
+    return Telemetry(boot, tseq, session, ack, s, x, y, yaw, state)
 
 
 # --------------------------------------------------------------------------- TurtleBot side
 @dataclass
 class LinkParams:
-    gap: float = 0.45               # m, TurtleBot centre to mouse centre along the path (measure at the start)
-    lookahead: float = 0.12         # m along the path past the slot that the mouse steers toward
-    min_separation: float = 0.28    # m: closer than this the mouse waits (same value in the firmware)
-    lag_ok: float = 0.08            # m the mouse may trail its slot before the TurtleBot slows down ...
-    lag_stop: float = 0.25          # ... and at this lag the TurtleBot waits for it
+    gap: float = 0.45               # m, TurtleBot centre to mouse centre at the start (measure it)
+    min_separation: float = 0.25    # m along the track: closer than this the mouse waits (firmware: same)
+    lag_ok: float = 0.08            # m the mouse may fall behind before the TurtleBot slows down ...
+    lag_stop: float = 0.25          # ... and at this much the TurtleBot waits for it
     max_linear: float = 0.12        # m/s: TurtleBot speed cap in this mode (keep below the mouse's top speed)
     max_angular: float = 1.2        # rad/s
-    reverse_margin: float = 0.10    # m beyond min_separation needed before the TurtleBot may back up
+    reverse_margin: float = 0.05    # m beyond min_separation needed before the TurtleBot may back up
     odom_timeout: float = 0.5       # s
     cmd_timeout: float = 0.5        # s without a command from the seeker -> stop
     telemetry_hold: float = 0.5     # s without word from the mouse -> TurtleBot waits
@@ -175,17 +125,17 @@ class LinkParams:
 
 
 def leash(v, w, lag, separation, p):
-    """Limit the TurtleBot's command so the mouse can keep its place. Returns (v, w, reason or "")."""
+    """Limit the TurtleBot's command so the mouse can keep up. Returns (v, w, reason or "")."""
     v = max(-p.max_linear, min(p.max_linear, v))
     w = max(-p.max_angular, min(p.max_angular, w))
     why = ""
     if v < 0.0 and separation < p.min_separation + p.reverse_margin:
         v, why = 0.0, "mouse right behind: not backing up"
-    if abs(v) > 0.005 and lag > p.lag_ok:          # spinning in place doesn't move the slot: never held
+    if abs(v) > 0.005 and lag > p.lag_ok:          # spinning in place is fine: the mouse replays it later
         scale = max(0.0, (p.lag_stop - lag) / (p.lag_stop - p.lag_ok))
         v, w = v * scale, w * scale                # same curvature, just slower
-        why = "waiting for the mouse (%.0f cm behind its spot)" % (100 * lag) if scale == 0.0 else \
-            "slowing for the mouse (%.0f cm behind its spot)" % (100 * lag)
+        why = "waiting for the mouse (%.0f cm behind)" % (100 * lag) if scale == 0.0 else \
+            "slowing for the mouse (%.0f cm behind)" % (100 * lag)
     return v, w, why
 
 
@@ -196,14 +146,14 @@ class LinkOutput:
     packets: List[str] = field(default_factory=list)
     status: str = ""
     events: List[str] = field(default_factory=list)
-    leader: Optional[Tuple[float, float, float]] = None     # shared frame
-    slot: Optional[Tuple[float, float]] = None
-    lag: float = math.nan                                    # m, mouse to its slot (its own estimate)
-    separation: float = math.nan                             # m, mouse to TurtleBot centre (estimate)
+    s: float = math.nan             # m, the TurtleBot's distance (incl. gap)
+    h: float = math.nan             # rad, the TurtleBot's heading relative to the start
+    lag: float = math.nan           # m the mouse is behind where it should be (its own estimate)
+    separation: float = math.nan    # m between them along the track
 
 
 class FollowLink:
-    """TurtleBot side of the pair: arming handshake, trail, target packets, leash. No ROS, no sockets."""
+    """TurtleBot side of the pair: arming handshake, move packets, leash. No ROS, no sockets."""
 
     def __init__(self, params=None, session_source=None):
         self.p = params or LinkParams()
@@ -213,7 +163,8 @@ class FollowLink:
         self.armed = self.arming = False
         self.session = self.seq = 0
         self.boot = 0
-        self.origin = self.trail = self.leader = None
+        self.origin = self.last_odom = None
+        self.s, self.h = 0.0, 0.0
         self.arm_at = -math.inf
         self.stop_reason = ""
         self.pending_events = []
@@ -237,9 +188,8 @@ class FollowLink:
         if odom is None:
             return False, "no odometry (is turtlebot3_robot.launch running?)"
         self.boot, self.session, self.seq = self.mouse.boot, self._new_session(), 0
-        self.origin = tuple(odom)
-        self.trail = Trail(self.p.gap)
-        self.leader = (self.p.gap, 0.0, 0.0)
+        self.origin = self.last_odom = tuple(odom)
+        self.s, self.h = self.p.gap, 0.0
         self.armed = self.arming = True
         self.arm_at = now
         self.stop_reason = ""
@@ -250,6 +200,19 @@ class FollowLink:
             self.pending_events.append("run stopped: " + reason)
         self.armed = self.arming = False
         self.stop_reason = reason
+
+    def _odometry(self, odom):
+        """Add the move since the last tick: distance along the heading (backwards counts negative)."""
+        x, y, yaw = odom
+        lx, ly, lyaw = self.last_odom
+        mid = lyaw + 0.5 * wrap(yaw - lyaw)
+        dx, dy = x - lx, y - ly
+        if math.hypot(dx, dy) > self.p.max_jump:
+            return False
+        self.s += dx * math.cos(mid) + dy * math.sin(mid)
+        self.h = wrap(yaw - self.origin[2])
+        self.last_odom = (x, y, yaw)
+        return True
 
     # ---- every tick (20 Hz)
     def tick(self, now, odom, odom_at, leader_v, cmd, cmd_at):
@@ -281,34 +244,28 @@ class FollowLink:
                 self.stop("the mouse did not acknowledge the start (firmware matches? right IP?)")
                 return self._stopped(out)
             else:
-                out.packets.append(format_reset(self.boot, self.session))
+                out.packets.append(format_reset(self.boot, self.session, p.gap))
                 out.status = "ARMING: waiting for the mouse"
                 return out
 
         if heard and self.mouse.session != self.session:
-            self.stop("the mouse ended the run (it went %.0f s without packets)" % 5.0 if self.mouse.session == 0
+            self.stop("the mouse ended the run (it went 5 s without packets)" if self.mouse.session == 0
                       else "the mouse is in another run")
             return self._stopped(out)
         if heard and self.mouse.state == FAULT:
-            self.stop("the mouse lost its slot (more than 1 m off); put it back in formation and re-arm")
+            self.stop("the mouse fell more than 1 m behind; put it back in formation and re-arm")
             return self._stopped(out)
 
-        if odom_fresh:
-            leader = to_shared(odom, self.origin, p.gap)
-            if math.hypot(leader[0] - self.leader[0], leader[1] - self.leader[1]) > p.max_jump:
-                self.stop("odometry jumped (TurtleBot restarted?)")
-                return self._stopped(out)
-            self.leader = leader
-            self.trail.update(*leader)
-        slot = self.trail.slot()
+        if odom_fresh and not self._odometry(odom):
+            self.stop("odometry jumped (TurtleBot restarted?)")
+            return self._stopped(out)
         self.seq += 1
-        out.packets.append(format_target(self.boot, self.session, self.seq, self.leader,
-                                         max(0.0, leader_v) if odom_fresh else 0.0, slot,
-                                         self.trail.carrot(p.lookahead)))
-        out.leader, out.slot = self.leader, slot
+        out.packets.append(format_move(self.boot, self.session, self.seq, self.s, self.h,
+                                       max(0.0, leader_v) if odom_fresh else 0.0))
+        out.s, out.h = self.s, self.h
         if self.mouse is not None and self.mouse.session == self.session:
-            out.lag = math.hypot(slot[0] - self.mouse.x, slot[1] - self.mouse.y)
-            out.separation = math.hypot(self.leader[0] - self.mouse.x, self.leader[1] - self.mouse.y)
+            out.separation = self.s - self.mouse.s
+            out.lag = out.separation - p.gap
 
         if not odom_fresh:
             out.status = "WAITING: no odometry"
@@ -359,11 +316,14 @@ class MouseCalibration:
 class MouseFollower:
     """Python twin of tail::Follower in follower_core.h. Times in ms (uint32 in C++)."""
     LINK_HOLD_MS, LINK_LOST_MS = 300, 5000
-    MIN_SEPARATION = 0.28
-    MAX_ERROR = 1.0
-    AT_SLOT, RESUME, OVERSHOOT = 0.04, 0.07, 0.15
-    LEADER_MOVING = 0.02
-    SPIN_START, SPIN_END = 0.6, 0.15
+    MIN_SEPARATION = 0.25           # m along the track (same as LinkParams.min_separation)
+    MAX_BEHIND = 1.0                # m behind its place -> FAULT
+    AT_PLACE, RESUME = 0.02, 0.05   # m: stop within this of its place when the TurtleBot is stopped
+    LEADER_MOVING = 0.02            # m/s
+    LOOKAHEAD = 0.02                # m: turn this much before the spot where the TurtleBot turned
+    SPACING = 0.005                 # m between remembered headings
+    PATH_MAX = 256                  # remembered headings (>= 1.3 m of track)
+    SPIN_START, SPIN_END = 0.5, 0.1     # rad heading error: spin in place / back to driving
     K_D, K_H = 1.5, 3.0
 
     def __init__(self, boot, cal=None):
@@ -371,20 +331,24 @@ class MouseFollower:
         self.boot = boot
         self.session = self.retired = self.sequence = 0
         self.last_packet = 0
-        self.x = self.y = self.yaw = 0.0
-        self.leader = (0.0, 0.0, 0.0)
-        self.leader_v = 0.0
-        self.slot = self.carrot = (0.0, 0.0)
-        self.have_target = self.fault = self.holding = self.spinning = False
-        self.vl = self.vr = 0.0
         self.state = IDLE
+        self.gap = 0.45                             # m, sent by the TurtleBot when a run starts
+        self._zero()
+
+    def _zero(self):
+        self.s = self.x = self.y = self.yaw = 0.0
+        self.leader_s = self.leader_v = 0.0
+        self.path = [(0.0, 0.0)]                    # (TurtleBot distance, its heading there)
+        self.have_move = self.fault = self.holding = self.spinning = False
+        self.vl = self.vr = 0.0
 
     def stop(self):
         self.vl = self.vr = 0.0
-        self.have_target = self.fault = self.holding = self.spinning = False
+        self.have_move = self.fault = self.holding = self.spinning = False
         if self.session:
             self.retired = self.session
         self.session = 0
+        self.state = IDLE
 
     def quantise(self, v):
         """Wheel speeds the motors can do reliably: 0, or between the two calibration points."""
@@ -396,6 +360,7 @@ class MouseFollower:
     def integrate(self, dt):
         v = 0.5 * (self.vl + self.vr)
         w = (self.vr - self.vl) / self.cal.track
+        self.s += v * dt
         if abs(w) < 1e-6:
             self.x += v * math.cos(self.yaw) * dt
             self.y += v * math.sin(self.yaw) * dt
@@ -403,6 +368,30 @@ class MouseFollower:
             self.x += v / w * (math.sin(self.yaw + w * dt) - math.sin(self.yaw))
             self.y -= v / w * (math.cos(self.yaw + w * dt) - math.cos(self.yaw))
         self.yaw = wrap(self.yaw + w * dt)
+
+    def remember(self, s, h):
+        """Record that the TurtleBot faced h when it had driven s."""
+        path = self.path
+        while len(path) > 1 and path[-1][0] > s + 0.001:   # it backed up: forget the stretch it undid
+            path.pop()
+        if s - path[-1][0] >= self.SPACING:
+            if len(path) >= self.PATH_MAX:
+                path.pop(0)
+            path.append((s, h))
+        elif len(path) > 1:
+            path[-1] = (path[-1][0], h)                    # same spot (spinning, or < SPACING on)
+
+    def heading_at(self, s):
+        """The TurtleBot's heading when it had driven s: the last remembered one at or before s."""
+        path = self.path
+        while len(path) > 1 and path[1][0] <= self.s:       # forget what the mouse has passed
+            path.pop(0)
+        h = path[0][1]
+        for ps, ph in path:
+            if ps > s:
+                break
+            h = ph
+        return h
 
     def packet(self, text, now):
         f = text.split(",")
@@ -412,35 +401,33 @@ class MouseFollower:
                     return False
                 self.stop()
                 return True
-            if f[0] == "reset" and len(f) == 3:
-                b, s = int(f[1]), int(f[2])
-                if b != self.boot or not s or s == self.retired:
+            if f[0] == "reset" and len(f) == 4:
+                b, s, gap = int(f[1]), int(f[2]), float(f[3])
+                if b != self.boot or not s or s == self.retired or not (0.1 <= gap <= 2.0):
                     return False
                 if self.session == s:
                     return True                       # a retry must not zero a moving mouse
                 if self.session != 0:
                     return False
-                self.session, self.sequence = s, 0
-                self.x = self.y = self.yaw = 0.0
-                self.vl = self.vr = 0.0
-                self.have_target = self.fault = self.holding = self.spinning = False
+                self.session, self.sequence, self.gap = s, 0, gap
+                self._zero()
                 self.last_packet = now
                 return True
-            if f[0] == "target" and len(f) == 12:
+            if f[0] == "move" and len(f) == 7:
                 b, s, q = int(f[1]), int(f[2]), int(f[3])
-                lx, ly, lyaw, lv, sx, sy, cx, cy = (float(v) for v in f[4:12])
+                ls, lh, lv = (float(v) for v in f[4:7])
             else:
                 return False
         except ValueError:
             return False
         if b != self.boot or not self.session or s != self.session or q <= self.sequence:
             return False
-        vals = (lx, ly, lyaw, lv, sx, sy, cx, cy)
-        if not all(math.isfinite(v) for v in vals) or max(abs(lx), abs(ly), abs(sx), abs(sy), abs(cx), abs(cy)) > 1000 \
-                or abs(lyaw) > math.pi + 0.01 or not (0.0 <= lv < 2.0):
+        if not all(math.isfinite(v) for v in (ls, lh, lv)) or abs(ls) > 10000 or abs(lh) > math.pi + 0.01 \
+                or not (0.0 <= lv < 2.0):
             return False
-        self.leader, self.leader_v, self.slot, self.carrot = (lx, ly, lyaw), lv, (sx, sy), (cx, cy)
-        self.sequence, self.last_packet, self.have_target = q, now, True
+        self.leader_s, self.leader_v = ls, lv
+        self.remember(ls, lh)
+        self.sequence, self.last_packet, self.have_move = q, now, True
         return True
 
     def control(self, now, connected):
@@ -458,26 +445,22 @@ class MouseFollower:
             if age > self.LINK_LOST_MS:
                 self.stop()                           # the run is over; the TurtleBot must re-arm
             return
-        if not self.have_target:
+        if not self.have_move:
             self.state = HOLD
             return
-        if math.hypot(self.leader[0] - self.x, self.leader[1] - self.y) < self.MIN_SEPARATION:
+        if self.leader_s - self.s < self.MIN_SEPARATION:
             self.state = TOO_CLOSE
             return
-        dx, dy = self.slot[0] - self.x, self.slot[1] - self.y
-        d = math.hypot(dx, dy)
-        if d > self.MAX_ERROR:
+        behind = self.leader_s - self.gap - self.s           # how far to drive to reach its place
+        if behind > self.MAX_BEHIND:
             self.fault = True
             self.state = FAULT
             return
-        ahead = dx * math.cos(self.yaw) + dy * math.sin(self.yaw)       # slot distance along our heading
-        cx, cy = self.carrot[0] - self.x, self.carrot[1] - self.y
-        err = wrap(math.atan2(cy, cx) - self.yaw) if math.hypot(cx, cy) > 0.02 else 0.0
+        err = wrap(self.heading_at(self.s + self.LOOKAHEAD) - self.yaw)
         moving = self.leader_v > self.LEADER_MOVING
-        behind = ahead < -self.AT_SLOT and d < self.OVERSHOOT          # slot behind us: never reverse, wait
-        if behind or (not moving and d < self.AT_SLOT):                 # at the slot and the TurtleBot stopped
-            self.holding = True
-        elif d > self.RESUME or (moving and ahead > 0.0):
+        if behind < -self.AT_PLACE or (not moving and behind < self.AT_PLACE):
+            self.holding = True                       # at (or past) its place: wait, never reverse
+        elif behind > self.RESUME or moving:
             self.holding = False
         if self.holding:
             self.spinning = False
@@ -488,13 +471,13 @@ class MouseFollower:
             self.spinning = True
         elif abs(err) < self.SPIN_END:
             self.spinning = False
-        if self.spinning:
-            s = c.mps_slow if err > 0 else -c.mps_slow
-            self.vl, self.vr = -s, s
+        if self.spinning:                             # the TurtleBot turned here: turn the same way
+            sp = c.mps_slow if err > 0 else -c.mps_slow
+            self.vl, self.vr = -sp, sp
             return
         v_max = c.mps_fast
         w_max = 2.0 * v_max / c.track
-        v = max(0.0, min(v_max, self.leader_v + self.K_D * ahead))
+        v = max(0.0, min(v_max, self.leader_v + self.K_D * behind))
         w = max(-w_max, min(w_max, self.K_H * err))
         vl, vr = v - 0.5 * w * c.track, v + 0.5 * w * c.track
         m = max(abs(vl), abs(vr))
@@ -503,5 +486,5 @@ class MouseFollower:
         self.vl, self.vr = self.quantise(vl), self.quantise(vr)
 
     def telemetry(self, tseq):
-        return "mouse,%d,%d,%d,%d,%.4f,%.4f,%.4f,%d" % (self.boot, tseq, self.session, self.sequence,
-                                                       self.x, self.y, self.yaw, self.state)
+        return "mouse,%d,%d,%d,%d,%.4f,%.4f,%.4f,%.4f,%d" % (self.boot, tseq, self.session, self.sequence,
+                                                            self.s, self.x, self.y, self.yaw, self.state)

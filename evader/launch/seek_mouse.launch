@@ -1,8 +1,9 @@
 <?xml version="1.0"?>
 <!--
-  The TurtleBot seeks the red ball (seek.launch) and the micromouse follows it, gap m behind along
-  its path. The mouse moves when the TurtleBot moves and stops when it stops; the TurtleBot slows
-  down or waits whenever the mouse falls behind or goes quiet.
+  The TurtleBot seeks the red ball (seek.launch, front camera) and the micromouse follows it: the
+  TurtleBot sends its moves (distance driven, heading) and the mouse repeats them gap m of travel
+  later, so it moves when the TurtleBot moves, stops when it stops and turns where it turned. The
+  TurtleBot slows down or waits whenever the mouse falls behind or goes quiet.
 
   BEFORE launching: put the mouse `gap` m (default 0.45, centre to centre) straight behind the
   TurtleBot, facing the same way, and switch the mouse on (it must say "Connected" on Serial).
@@ -36,6 +37,8 @@
   <!-- Gentler seeking so the mouse can keep up (mouse_leader also caps the speed). -->
   <param name="/evade/seeker/approach_speed" value="0.10"/>
   <param name="/evade/seeker/search_w" value="0.8"/>
+  <!-- The mouse can't reverse: the TurtleBot may only back up ~15 cm towards it. -->
+  <param name="/evade/seeker/check_backup" value="0.12"/>
 
   <node pkg="evader" type="mouse_leader.py" name="mouse_follow" output="screen" required="true">
     <rosparam command="load" file="$(find evader)/config/mouse_follow.yaml"/>
