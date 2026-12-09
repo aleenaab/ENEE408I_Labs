@@ -126,21 +126,21 @@ Two ~60° webcams cover about 120° of the 360° around the robot. Balls from th
 
 ## Ball seeker: find the red ball and drive to it
 
-A separate behaviour in the same package (`launch/seek.launch`, `scripts/ball_seeker.py`, logic in `src/evader/seeker.py`). It uses only the **front camera**, plus the LiDAR for obstacles:
+A separate behaviour in the same package (`launch/seek.launch`, `scripts/ball_seeker.py`, logic in `src/evader/seeker.py`). **Only the front camera** decides where the ball is and whether it has been reached. The LiDAR is just a bumper:
 
 1. **Search:** it spins in place to look around. If nothing turns up, it drives about 0.8 m toward open space it hasn't searched from yet, and spins again. It stays within 2 m of where it started (`seeker/area_radius`).
 2. **Confirm:** it believes a detection only after the same spot is seen 3 times within 0.6 s, so stray red specks don't send it off.
-3. **Approach:** it turns to face the ball, drives toward it and slows down near it. Up close it uses the LiDAR for the exact distance. It **stops about 15 cm in front of the ball** (`seeker/target_distance` = 0.32 m centre to centre), facing it.
-4. **Obstacles:** if something other than the ball is in the way, it sidesteps toward the open side and looks for the ball again. It never drives into anything the LiDAR sees.
+3. **Approach:** it turns to face the ball, drives toward it and slows down near it. It **stops about 16 cm in front of the ball** (`seeker/target_distance` = 0.38 m centre to centre), facing it. At that distance the whole 22 cm ball still fits in the camera's view.
+4. **Obstacles (LiDAR bumper):** it slows down for anything ahead and stops 12 cm before it. Nothing the LiDAR sees is ever ignored or taken for the ball. If something other than the ball is in the way, it sidesteps toward the open side and looks for the ball again. **The LiDAR only sees things taller than about 18 cm** (its scan height). Low boxes, chair feet and bags are invisible to it, so keep them out of the area.
 5. **Lost / moved:** if the ball moves away (for more than 1 s), it follows. If it loses sight of the ball far away, it turns toward where the ball was last seen, then searches again.
-6. **Arrival:** only when the ball is in front of it (within 20°). It **beeps** (the TurtleBot's built-in buzzer), logs `*** REACHED THE BALL: N cm in front of it ***`, sets `/seeker/arrived` to true, and stays there. The motor board stops sending odometry for ~2.5 s while it beeps; the seeker just holds still through that (`beep:=false` turns the beep off).
+6. **Arrival:** only when the **camera** sees the ball right in front of it (within 15°, in a frame less than 0.4 s old) at the stopping distance. If the camera loses the ball in the last few centimetres, it drives the rest on odometry and then **checks**. It looks for 1 s, backs up 20 cm if needed so the whole ball is in view, and only says "reached" if the camera sees the ball close. Otherwise it searches again. It **beeps** (the TurtleBot's built-in buzzer), logs `*** REACHED THE BALL: N cm in front of it ***`, sets `/seeker/arrived` to true, and stays there. The motor board stops sending odometry for ~2.5 s while it beeps; the seeker just holds still through that (`beep:=false` turns the beep off).
 7. **Run `turtlebot3_robot.launch` only once.** A second copy makes ROS shut one of them down ("new node registered with same name"), and the robot loses odometry or the LiDAR.
 
-**Robust to an uncalibrated camera** (fixed after the first robot run on 2026-12-09, where it reached the ball and then drove off):
-- Anything the LiDAR sees **in the ball's direction**, at roughly the camera's distance, is treated as the ball and used as the exact distance. A wrong camera distance can no longer make the ball look like an obstacle to detour around.
-- Up close, where the camera can't see the whole ball, it finishes on the ball's remembered position, using the LiDAR when it can see the ball.
-- It ignores other red blobs while it's chasing a ball.
-- Once it arrives, it only leaves if the ball really moved (for 1 s) or the LiDAR shows it gone.
+**Fixes from the robot runs on 2026-12-09:**
+- Earlier versions let the LiDAR "confirm" the ball. It took chair legs and boxes near the ball for the ball, "arrived" at them, and skipped them in its obstacle check, so it drove into them. Now the LiDAR never moves the ball estimate.
+- The arrival beep freezes the motor board's odometry for ~2.5 s. The seeker holds still through that instead of resetting.
+- It ignores other red blobs while it's chasing a ball. If a bogus detection drags the estimate off, it moves back to where the detections keep landing.
+- Once it arrives, it only leaves if the camera sees the ball move away (for 1 s). If the camera stops seeing it for 3 s, it checks (backs up and looks), and searches again if the ball is gone. It beeps once per ball spot.
 
 **Run it** (window 1: `roscore`, window 2: `roslaunch turtlebot3_bringup turtlebot3_robot.launch`):
 ```bash
@@ -149,21 +149,23 @@ roslaunch evader seek.launch front_device:=0
 It starts moving **3 s after launch**. Pause or resume it from another window:
 ```bash
 rostopic pub -1 /seeker/enable std_msgs/Bool false     # pause (true = resume)
-rostopic echo /seeker/state                            # SEARCH_SPIN, SEARCH_MOVE, APPROACH, DETOUR, ARRIVED, LOST
+rostopic echo /seeker/state                            # SEARCH_SPIN, SEARCH_MOVE, APPROACH, DETOUR, FINAL, CHECK, ARRIVED, LOST
 rostopic echo /seeker/ball                             # where it thinks the ball is (robot frame)
 ```
-If it stops noticeably short of the ball, the camera is misjudging distance and the LiDAR can't see the ball. Calibrate the camera (bring-up steps 2 and 5), or lower `seeker/target_distance`.
+**If it stops short of the ball or drives too close, the camera is misjudging distance** (it isn't calibrated yet). Check it: put the ball 0.5 m and 1.0 m in front of the camera, and compare with `rostopic echo -n 5 /evade/cam_det/range`. Calibrate the camera (bring-up steps 2 and 5), or adjust `seeker/target_distance` in `config/evader.yaml`. Don't go much below 0.36, or the ball no longer fits in the camera's view.
 
 Ctrl+C always stops it. The launch defaults match the front camera as mounted on 2026-12-08 (on its side, turned ~8° left, tilted ~8° down). If you remount it upright and facing straight ahead, add `front_roll:=0 front_yaw:=0 front_pitch:=0.1`. `start_enabled:=false` starts it paused. `use_scan:=false` runs without the LiDAR, which means no obstacle avoidance.
 
-**Simulation** (`test/test_seeker.py`, 10 noise seeds per case): it reached the ball and stopped facing it 10/10 times for each of these:
+**Simulation** (`test/test_seeker.py`, 10 noise seeds per case; the simulated camera can't see through obstacles): it reached the ball and stopped facing it 10/10 times for each of these:
 - ball straight ahead: ~14 s
 - ball behind it: ~14 s
 - ball to the side: ~15 s
 - ball behind a box: ~23 s
 - ball beyond camera range: ~2 min of searching
+- clutter (posts and legs) around the ball, with the detector missing 40% of frames. The old LiDAR-confirmed version "reached" a post 0.8 m from the ball here
+- camera distance 30% off, 40% missed frames, bogus far detections, and a camera that can't see closer than 0.45 m
 
-It never touched the ball or a wall.
+It never touched the ball or a wall. With no ball, or with the ball picked up during the approach, it never said "reached".
 
 ## Install on the Pi (one time)
 

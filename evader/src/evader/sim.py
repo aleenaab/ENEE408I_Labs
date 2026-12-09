@@ -289,15 +289,20 @@ class SeekerSim:
     """Robot + front camera (+ LiDAR) + one ball, driven by evader.seeker.BallSeeker."""
 
     def __init__(self, seeker, config=None, ball_xy=(2.0, 0.0), start_pose=(0.0, 0.0, 0.0), use_scan=True,
-                 camera_min_range=0.3, range_bias=1.0, ball_in_scan=True, false_far_rate=0.0, beep_stall=0.0):
+                 camera_min_range=0.3, range_bias=1.0, ball_in_scan=True, false_far_rate=0.0, beep_stall=0.0,
+                 miss_rate=0.0, ball_removed_at=None):
         """Real-camera troubles (seen on the robot, 2026-12-09) can be switched on:
         camera_min_range: closer than this the camera loses the ball (fills / leaves the frame)
         range_bias:       camera distance off by this factor (uncalibrated camera / mount)
         ball_in_scan:     False = the LiDAR cannot see the ball (ball lower than its scan plane)
         false_far_rate:   chance per frame of a bogus far detection in the ball's direction
+        miss_rate:        chance per frame the detector misses the ball (real robot: ~40%)
+        ball_removed_at:  s: someone picks the ball up (it vanishes from camera and LiDAR)
+        The camera never sees the ball through an obstacle.
         """
         self.camera_min_range, self.range_bias = camera_min_range, range_bias
         self.ball_in_scan, self.false_far_rate = ball_in_scan, false_far_rate
+        self.miss_rate, self.ball_removed_at = miss_rate, ball_removed_at
         # beep_stall: s the robot's odometry freezes after each arrival beep (OpenCR plays it blocking)
         self.beep_stall, self.beeps = beep_stall, 0
         self.stall_from = self.stall_until = -1.0
@@ -319,6 +324,18 @@ class SeekerSim:
             gap = min(gap, math.hypot(x - cx, y - cy) - cr)
         return gap - self.c.contact_radius
 
+    def _occluded(self, rel):
+        """Is the line of sight from the robot to the ball blocked by an obstacle?"""
+        o = np.array([self.robot.x, self.robot.y])
+        L = float(np.hypot(*rel))
+        u = rel / L
+        for cx, cy, cr in self.c.obstacles:
+            d = np.array([cx, cy]) - o
+            t = float(np.clip(d @ u, 0.0, L))
+            if np.hypot(*(d - t * u)) < cr:
+                return True
+        return False
+
     def run(self, duration, enabled=True, ball_velocity_at=None):
         """ball_velocity_at(t) -> (vx, vy) lets the ball move (e.g. pushed away after arrival)."""
         c = self.c
@@ -338,6 +355,9 @@ class SeekerSim:
             if ball_velocity_at is not None:
                 self.ball.v = np.array(ball_velocity_at(t), dtype=float)
                 self.ball.p += self.ball.v * dt
+            gone = self.ball_removed_at is not None and t >= self.ball_removed_at
+            if gone:
+                self.ball.p = np.array([1e3, 1e3])
             rel = self.ball.p - np.array([self.robot.x, self.robot.y])
             dist = float(np.hypot(*rel))
             min_ball_gap = min(min_ball_gap, dist - c.contact_radius - self.ball.radius)
@@ -345,7 +365,8 @@ class SeekerSim:
             if k % 4 == 0:                                         # camera, 15 fps
                 bearing = math.atan2(rel[1], rel[0]) - self.robot.yaw
                 seen = any(abs(wrap_angle(bearing - cy)) < half for cy in yaws)
-                if seen and self.camera_min_range < dist < c.camera_range:
+                missed = bool(self.miss_rate) and self.rng.random() < self.miss_rate
+                if seen and self.camera_min_range < dist < c.camera_range and not self._occluded(rel) and not missed:
                     u = rel / dist
                     n = np.array([-u[1], u[0]])
                     robot_xy = np.array([self.robot.x, self.robot.y])

@@ -4,7 +4,7 @@
 Logic: src/evader/seeker.py (tested in test/test_seeker.py). This node only moves data.
 
 Subscribes:  /evade/cam_det (ball detections from the front camera's ball_detector, robot frame),
-             /odom, /scan (optional, for obstacles and the exact final distance), /seeker/enable
+             /odom, /scan (optional: a bumper only, never used to find the ball), /seeker/enable
 Publishes:   /cmd_vel, /seeker/state (std_msgs/String, latched), /seeker/ball (PointStamped, robot frame),
              /seeker/arrived (std_msgs/Bool, latched: true while it is at the ball),
              /sound (turtlebot3_msgs/Sound): the robot beeps when it reaches the ball
@@ -164,7 +164,7 @@ class BallSeekerNode:
                 self.arrived_pub.publish(Bool(out.state == "ARRIVED"))
             self.last_state = out.state
         if out.arrived:
-            rospy.logwarn("ball_seeker: *** REACHED THE BALL: %.0f cm in front of it. Holding here; "
+            rospy.logwarn("ball_seeker: *** REACHED THE BALL (camera): %.0f cm in front of it. Holding here; "
                           "it will follow if the ball moves. ***",
                           100 * max(out.ball_range - self.seeker.p.ball_radius - self.seeker.p.robot_radius, 0.0))
             if self.beep and self.sound_pub is not None:

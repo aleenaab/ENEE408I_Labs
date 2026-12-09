@@ -160,7 +160,8 @@ brain:
 # Tuned in simulation (test/test_seeker.py).
 # ---------------------------------------------------------------------------
 seeker:
-  target_distance: 0.32     # m, ball centre to robot centre when it stops (~15 cm gap)
+  target_distance: 0.38     # m, ball centre to robot centre when it stops (~16 cm gap; much closer
+                            #    and the ball no longer fits in the camera's view)
   approach_speed: 0.18      # m/s, top speed toward the ball
   slow_zone: 0.6            # m before the target where it slows down
   search_w: 1.0             # rad/s while spinning to look around (lower if detections blur)

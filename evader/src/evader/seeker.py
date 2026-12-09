@@ -1,12 +1,19 @@
 """Ball seeker: find the red ball with the front camera and drive up to it (no ROS).
 
-    SEARCH_SPIN ──ball confirmed──> APPROACH ──close enough──> ARRIVED
-        │   ▲                          │  ▲                       │ ball moved away
-        │   └──── nothing new ─────┐   │  └───────────────────────┘
-     full turn, no ball            │   │ ball lost (far)
-        ▼                          │   ▼
-    SEARCH_MOVE ──done/blocked─────┘  LOST: turn toward where it was last seen, then search
+    SEARCH_SPIN ──ball confirmed──> APPROACH ──camera: ball right in front──> ARRIVED (beep)
+        │   ▲                         │   │  ▲                                   │ ball moved away
+        │   └──── nothing new ─────┐  │   │  └───────────────────────────────────┘
+     full turn, no ball            │  │   └─ camera lost it up close ─> FINAL (last few cm on odometry)
+        ▼                          │  │                                    ▼
+    SEARCH_MOVE ──done/blocked─────┘  │ lost far away     CHECK: stop and look, back up 20 cm, look again.
+                                      ▼                   Camera sees the ball close -> ARRIVED, else LOST
+                                    LOST: turn toward where it was, then search
     APPROACH blocked by something else ──> DETOUR (sidestep toward the open side) ──> APPROACH
+
+ONLY THE FRONT CAMERA says where the ball is and whether it was reached. The LiDAR (optional) is
+just a bumper: it never moves the ball estimate, and it never ignores anything when deciding whether
+the way ahead is clear. (Letting the LiDAR "confirm" the ball made the robot chase and "arrive" at
+chair legs and boxes near the ball and then drive into them: robot run, 2026-12-09.)
 
 Inputs every step (BallSeeker.step): odometry pose, the LiDAR scan (optional, robot frame),
 and the camera detections that arrived since the last step (robot frame). Output: velocity
@@ -28,9 +35,12 @@ from evader.geometry import wrap_angle
 
 @dataclass
 class SeekerParams:
-    target_distance: float = 0.32     # m, ball centre to robot centre when it stops (~12-15 cm gap)
+    target_distance: float = 0.38     # m, ball centre to robot centre when it stops (~16 cm gap). Much
+                                      #    closer and the 22 cm ball no longer fits in the camera's view
     arrive_tolerance: float = 0.04    # m
-    resume_distance: float = 0.15     # m: follow again once the ball is this much farther than the target
+    arrive_facing_deg: float = 15.0   # the ball must be within this of straight ahead to count as reached
+    arrive_fresh: float = 0.4         # s: "reached" needs a camera detection at most this old
+    resume_distance: float = 0.15     # m: follow again once the ball is this much farther than where we stopped
     approach_speed: float = 0.18      # m/s, top speed while approaching (robot max ~0.20)
     slow_zone: float = 0.6            # m before the target where it starts slowing down
     min_approach_fraction: float = 0.2  # never crawl slower than this fraction of approach_speed
@@ -42,21 +52,29 @@ class SeekerParams:
     confirm_window: float = 0.6       # ... within this many seconds before the ball is believed
     confirm_radius: float = 0.4       # m, "same spot"
     smoothing: float = 0.4            # 0..1 weight of each new detection in the ball estimate
-    ball_timeout: float = 0.8         # s without a detection before the ball counts as lost
-    close_range: float = 0.8          # m: if the camera loses the ball closer than this, finish on its
-                                      #    remembered position (the camera can't see it whole up close)
-    blind_time: float = 10.0          # s allowed for that blind finish
+    ball_timeout: float = 0.8         # s without a camera detection before the ball counts as out of sight
     resume_time: float = 1.0          # s the ball must stay farther away before it follows again
-    arrived_patience: float = 3.0     # s without any sign of the ball before ARRIVED gives up (LiDAR only)
-    ball_sector_margin_deg: float = 6.0   # LiDAR returns within the ball's angular size + this are the ball ...
-    lidar_ratio_min: float = 0.55     # ... if their distance is within these factors of the camera's estimate
-    lidar_ratio_max: float = 1.7      #     (an uncalibrated camera can be off by ~30%)
+    blind_range: float = 0.6          # m: the camera lost the ball closer than this, straight ahead ->
+    blind_angle_deg: float = 25.0     #    drive the last few cm on odometry (FINAL), then CHECK with the camera
+    final_time: float = 4.0           # s, longest FINAL drive
+    check_wait: float = 1.0           # s CHECK waits for the camera before backing up
+    check_backup: float = 0.2         # m it backs up to get the whole ball back into view
+    check_look: float = 1.5           # s it looks after backing up before giving up (LOST)
+    check_accept: float = 0.3         # m: in CHECK, a ball this far beyond target_distance counts as reached
+    arrived_patience: float = 3.0     # s ARRIVED goes without seeing the ball before it CHECKs it is still there
+    bump_arrive_range: float = 0.7    # m: the LiDAR bumper stopped us at something exactly where the camera
+                                      #    sees the ball (closer than this) -> that counts as reached too
+    ball_sector_margin_deg: float = 8.0  # LiDAR points within the ball's angular size + this ...
+    ball_near_factor: float = 0.6     # ... and not nearer than this x the camera's distance may be the ball
+                                      #    (only used to tell "ball" from "obstacle in the way", never to move the ball)
+    lidar_height: float = 0.18        # m, LiDAR scan plane above the floor (Burger: ~0.18)
     lost_turn_time: float = 2.5       # s spent turning toward where it was last seen
     search_w: float = 1.0             # rad/s while spinning to look around (slower = sharper images)
     wander_distance: float = 0.8      # m driven between spins
     min_wander: float = 0.3           # m, shortest drive worth making
     area_radius: float = 2.0          # m, stay within this of the start point (0 = no limit)
-    obstacle_stop: float = 0.12       # m between the robot's edge and anything ahead before it stops
+    obstacle_stop: float = 0.12       # m between the robot's edge and ANYTHING ahead before it stops
+    brake_gain: float = 1.0           # 1/s: speed limit = this x (free gap ahead - obstacle_stop)
     wander_clearance: float = 0.35    # m kept free beyond a wander drive's end
     novelty_weight: float = 1.0       # prefer wander spots far from where we already looked around
     detour_trigger: float = 0.35      # m between the robot's edge and a non-ball obstacle ahead that starts a detour
@@ -64,10 +82,8 @@ class SeekerParams:
     detour_distance: float = 0.4      # m sidestepped (at 60, 90 or 120 deg off the ball's direction), then look again
     robot_radius: float = 0.11
     ball_radius: float = 0.11
-    lidar_refine: bool = True         # use the LiDAR for the exact final distance to the ball
     pose_timeout: float = 0.5         # s: older odometry -> stop and hold our place ...
     odom_lost_time: float = 5.0       # ... and only after this long start over (WAITING)
-    arrive_facing_deg: float = 20.0   # the ball must be within this of straight ahead to count as reached
 
     @classmethod
     def from_dict(cls, values):
@@ -94,10 +110,9 @@ class SeekerOutput:
     v: float = 0.0
     w: float = 0.0
     state: str = "WAITING"
-    ball_range: float = math.nan          # m, robot centre to ball centre
+    ball_range: float = math.nan          # m, robot centre to ball centre (camera estimate)
     ball_bearing: float = math.nan        # rad, + = left
-    arrived: bool = False                 # True on the step the robot reaches the ball (beep!)
-    lidar_sees_ball: bool = False
+    arrived: bool = False                 # True on the step the robot reaches a new ball spot (beep!)
     events: List[str] = field(default_factory=list)
 
 
@@ -109,8 +124,8 @@ class BallSeeker:
         self.state = "WAITING"
         self.state_since = 0.0
         self.start_xy = None
-        self.ball = None                  # (x, y) odom
-        self.ball_seen = -math.inf
+        self.ball = None                  # (x, y) odom, from the camera only
+        self.ball_seen = -math.inf        # last camera detection of the tracked ball
         self.last_range = math.inf
         self.last_bearing = 0.0
         self.recent = []                  # [(t, (x, y))] recent detections in odom
@@ -119,14 +134,14 @@ class BallSeeker:
         self.spin_dir = 1.0
         self.executor = None
         self.last_move_heading = None
-        self.nothing_ahead_since = None
         self.blocked_since = None
         self.detour_side = 0.0           # +1 left / -1 right, kept for the whole approach
         self.looked_from = []            # positions where a full search spin was done
-        self.camera_seen = -math.inf     # last camera detection of the tracked ball
-        self.lidar_seen = -math.inf      # last time the LiDAR confirmed it
-        self.lidar_ever = False          # has the LiDAR ever seen this ball? (it may be too low)
         self.farther_since = None
+        self.arrived_range = math.nan    # camera distance when we arrived
+        self.beeped_at = None            # ball position (odom) of the last announced arrival
+        self.check_phase = None          # CHECK: "wait" -> "back" -> "look"
+        self.check_since = 0.0
         self.out = SeekerOutput()
 
     # ------------------------------------------------------------------ helpers
@@ -137,8 +152,9 @@ class BallSeeker:
             self.state_since = now
             if state == "SEARCH_SPIN":
                 self.spun = 0.0
-            if state not in ("SEARCH_MOVE", "DETOUR"):
+            if state not in ("SEARCH_MOVE", "DETOUR", "CHECK"):
                 self.executor = None
+            self.blocked_since = None
 
     @staticmethod
     def _to_odom(pose, x, y):
@@ -152,91 +168,89 @@ class BallSeeker:
         return c * dx + s * dy, -s * dx + c * dy
 
     def _ingest(self, inp):
-        """Add new detections; return True if the ball estimate was confirmed/updated."""
+        """Add new camera detections to the ball estimate."""
         p = self.p
-        updated = False
         for x, y in inp.detections:
             q = self._to_odom(inp.pose, x, y)
             self.recent.append((inp.now, q))
             self.recent = [(t, r) for t, r in self.recent if inp.now - t <= p.confirm_window]
             near = [r for _, r in self.recent if np.hypot(*(r - q)) < p.confirm_radius]
             locked = self.ball is not None and (inp.now - self.ball_seen < p.ball_timeout or
-                                                self.state in ("APPROACH", "ARRIVED", "DETOUR"))
+                                                self.state in ("APPROACH", "ARRIVED", "DETOUR", "FINAL", "CHECK"))
             matches = self.ball is not None and np.hypot(*(q - self.ball)) < max(p.confirm_radius * 1.5,
                                                                                  0.35 * np.hypot(x, y))
             if matches:
                 self.ball = (1.0 - p.smoothing) * self.ball + p.smoothing * q
+            elif locked and len(near) >= p.confirm_hits and inp.now - self.ball_seen > 0.3:
+                # The estimate stopped matching (a bogus detection dragged it off, or the ball moved)
+                # while detections keep landing together elsewhere: that is where the ball is.
+                self.ball = np.mean(near, axis=0)
             elif locked:
                 continue          # stay on the ball we are chasing; ignore other blobs (fragments, specks)
             elif len(near) >= p.confirm_hits:
                 self.ball = np.mean(near, axis=0)
-                self.lidar_ever = False
                 self.out.events.append("ball spotted at %.2f m" % math.hypot(x, y))
             else:
                 continue
-            self.ball_seen = self.camera_seen = inp.now
-            updated = True
-        return updated
+            self.ball_seen = inp.now
 
-    def _ball_sector(self, scan, brg, rng):
-        """Mask of LiDAR points that belong to the ball: in its direction and roughly at its distance."""
-        p = self.p
-        ang = np.arctan2(scan[:, 1], scan[:, 0])
-        d = np.hypot(scan[:, 0], scan[:, 1])
-        half = math.asin(min(1.0, (p.ball_radius + 0.05) / max(rng, p.ball_radius + 0.06))) + \
-            math.radians(p.ball_sector_margin_deg)
-        in_dir = np.abs(np.arctan2(np.sin(ang - brg), np.cos(ang - brg))) < half
-        centre = d + p.ball_radius
-        return in_dir & (centre > p.lidar_ratio_min * rng) & (centre < p.lidar_ratio_max * rng + 0.3)
+    def _forget_ball(self):
+        """Drop the remembered ball: a new search starts from scratch."""
+        self.ball = None
+        self.ball_seen = -math.inf
+        self.recent = []
+        self.beeped_at = None
 
-    def _lidar_ball(self, scan, brg, rng):
-        """(range, bearing) of the ball from the LiDAR, or None if it does not see it there."""
-        if not self.p.lidar_refine or scan is None or not len(scan) or rng > 3.0:
-            return None
-        sel = self._ball_sector(scan, brg, rng)
-        if sel.sum() < 2:
-            return None
-        pts = scan[sel]
-        d = np.hypot(pts[:, 0], pts[:, 1])
-        # A ball is narrow: just outside its angular size there is open space (or something farther)
-        # on at least one side. A box or wall face continues at the same distance on both sides.
-        dmin = float(d.min())
-        ang = np.arctan2(scan[:, 1], scan[:, 0])
-        dist = np.hypot(scan[:, 0], scan[:, 1])
-        off = np.arctan2(np.sin(ang - brg), np.cos(ang - brg))
-        half = math.asin(min(1.0, (self.p.ball_radius + 0.05) / max(dmin + self.p.ball_radius, 0.2))) + \
-            math.radians(self.p.ball_sector_margin_deg)
-        flank = (np.abs(off) > half) & (np.abs(off) < half + math.radians(10)) & (dist < dmin + 0.08)
-        if (flank & (off > 0)).any() and (flank & (off < 0)).any():
-            return None
-        near = pts[d < d.min() + self.p.ball_radius]          # the near face of the ball
-        b = math.atan2(near[:, 1].mean(), near[:, 0].mean())
-        return float(d.min()) + self.p.ball_radius, b
-
-    def _ahead_points(self, scan, exclude=None, half_width=None):
-        """Robot-frame LiDAR points in the corridor straight ahead (optionally minus the ball)."""
+    # ---- LiDAR: a bumper only. It never moves the ball estimate. ----
+    def _ahead_points(self, scan, half_width=None):
+        """Robot-frame LiDAR points in the corridor straight ahead."""
         if scan is None or not len(scan):
             return None
         hw = self.p.robot_radius + 0.03 if half_width is None else half_width
-        if exclude is not None:
-            scan = scan[~self._ball_sector(scan, *exclude)]      # exclude = (bearing, range) of the ball
         return scan[(scan[:, 0] > 0.0) & (np.abs(scan[:, 1]) < hw)]
 
-    def _blocked_ahead(self, scan, exclude=None):
-        pts = self._ahead_points(scan, exclude)
-        if pts is None or not len(pts):
-            return False
-        return float(pts[:, 0].min()) - self.p.robot_radius < self.p.obstacle_stop
+    def _ahead_gap(self, scan):
+        """Free distance from the robot's front edge to the nearest thing ahead (None without LiDAR)."""
+        pts = self._ahead_points(scan)
+        if pts is None:
+            return None
+        return float(pts[:, 0].min()) - self.p.robot_radius if len(pts) else 3.0
 
-    def _free_distance(self, scan, rel_angle, exclude=None):
+    def _blocked_ahead(self, scan):
+        gap = self._ahead_gap(scan)
+        return gap is not None and gap < self.p.obstacle_stop
+
+    def _free_distance(self, scan, rel_angle):
         """Free straight-line distance (robot edge to first obstacle) at rel_angle from the heading."""
         if scan is None or not len(scan):
             return None
-        pts = scan if exclude is None else scan[~self._ball_sector(scan, *exclude)]
         c, s = math.cos(-rel_angle), math.sin(-rel_angle)
-        rot = np.stack([c * pts[:, 0] - s * pts[:, 1], s * pts[:, 0] + c * pts[:, 1]], axis=1)
+        rot = np.stack([c * scan[:, 0] - s * scan[:, 1], s * scan[:, 0] + c * scan[:, 1]], axis=1)
         ahead = rot[(rot[:, 0] > 0.0) & (np.abs(rot[:, 1]) < self.p.robot_radius + 0.05)]
         return float(ahead[:, 0].min()) - self.p.robot_radius if len(ahead) else 3.0
+
+    def _ball_scan_radius(self):
+        """Half-width of the ball where the LiDAR's scan plane cuts it (0 if the ball is too low)."""
+        dz = self.p.lidar_height - self.p.ball_radius
+        return math.sqrt(max(self.p.ball_radius ** 2 - dz * dz, 0.0))
+
+    def _could_be_ball(self, pts, rng, brg):
+        """LiDAR points that might be the camera's ball: in its direction and not much nearer."""
+        p = self.p
+        ang = np.arctan2(pts[:, 1], pts[:, 0])
+        d = np.hypot(pts[:, 0], pts[:, 1])
+        half = math.asin(min(1.0, (p.ball_radius + 0.05) / max(rng, p.ball_radius + 0.06))) + \
+            math.radians(p.ball_sector_margin_deg)
+        in_dir = np.abs(np.arctan2(np.sin(ang - brg), np.cos(ang - brg))) < half
+        return in_dir & (d + self._ball_scan_radius() > p.ball_near_factor * rng)
+
+    def _bumper_at_ball(self, now, pt, rng, brg):
+        """The bumper stopped us at `pt`: is that exactly where the camera sees the ball right now?"""
+        p = self.p
+        centre = math.hypot(pt[0], pt[1]) + self._ball_scan_radius()
+        return (now - self.ball_seen <= p.arrive_fresh and rng <= p.bump_arrive_range and
+                abs(brg) <= math.radians(p.arrive_facing_deg) and
+                abs(centre - rng) <= max(0.12, 0.35 * rng))   # (uncalibrated camera: ~30% off)
 
     def _choose_wander(self, pose, scan):
         """Heading (odom) and distance for the next search move, or None if boxed in."""
@@ -305,21 +319,8 @@ class BallSeeker:
         if self.ball is not None:
             bx, by = self._to_robot(pose, self.ball)
             rng, brg = math.hypot(bx, by), math.atan2(by, bx)
-            # The LiDAR measures the ball exactly (when it is tall enough to be in its scan plane):
-            # use it for the distance and keep the ball "in sight" when the camera can't see it.
-            if (self.state in ("APPROACH", "ARRIVED", "DETOUR") or now - self.camera_seen < p.ball_timeout) \
-                    and abs(brg) < math.radians(100):     # the front camera's ball is never behind us
-                lb = self._lidar_ball(inp.scan_base, brg, rng)
-                if lb is not None:
-                    rng, brg = lb
-                    self.ball = self._to_odom(pose, rng * math.cos(brg), rng * math.sin(brg))
-                    self.ball_seen = self.lidar_seen = now
-                    if not self.lidar_ever:
-                        self.lidar_ever = True
-                        self.out.events.append("LiDAR sees the ball too (%.2f m)" % rng)
-            self.out.lidar_sees_ball = now - self.lidar_seen < 0.3
             self.out.ball_range, self.out.ball_bearing = rng, brg
-        fresh = self.ball is not None and now - self.ball_seen < p.ball_timeout
+        fresh = self.ball is not None and now - self.ball_seen < p.ball_timeout     # camera sees it
         if fresh:
             self.last_range, self.last_bearing = rng, brg
 
@@ -327,15 +328,39 @@ class BallSeeker:
             self.out.state = self.state
             return self.out                                    # v = w = 0, keep watching
 
+        scan = inp.scan_base
         v = w = 0.0
-        # ---- ball in sight -------------------------------------------------------------
-        if fresh:
-            self.nothing_ahead_since = None
-            if self.state in ("SEARCH_SPIN", "SEARCH_MOVE", "LOST"):
+        if fresh and self.state in ("SEARCH_SPIN", "SEARCH_MOVE", "LOST", "FINAL"):
+            if self.state != "FINAL":
                 self.detour_side = 0.0
-                self._set("APPROACH", now, "ball at %.2f m, %+.0f deg" % (rng, math.degrees(brg)))
-            if self.state == "ARRIVED":
-                if rng > p.target_distance + p.resume_distance:
+            self._set("APPROACH", now, "ball at %.2f m, %+.0f deg" % (rng, math.degrees(brg)))
+
+        # ---- APPROACH: drive at the ball the camera sees --------------------------------
+        if self.state == "APPROACH":
+            if fresh:
+                if rng <= p.target_distance + p.arrive_tolerance:
+                    w = self._arrive_if_facing(now, rng, brg)
+                else:
+                    v, w = self._approach_command(rng, brg, scan)
+                    self._watch_the_way(now, scan, rng, brg)
+            elif self.last_range <= p.blind_range and abs(self.last_bearing) <= math.radians(p.blind_angle_deg):
+                self._set("FINAL", now, "camera lost the ball up close (%.2f m); driving the last %.0f cm"
+                          % (self.last_range, 100 * max(self.last_range - p.target_distance, 0.0)))
+            else:
+                self._set("LOST", now, "lost sight of the ball at %.2f m" % self.last_range)
+
+        # ---- FINAL: the last few cm to where the camera last saw it, then confirm ---------
+        if self.state == "FINAL":
+            if rng <= p.target_distance + p.arrive_tolerance or now - self.state_since > p.final_time or \
+                    self._blocked_ahead(scan):
+                self._start_check(now, "at the ball's last position; checking with the camera")
+            else:
+                v, w = self._approach_command(rng, brg, scan)
+
+        # ---- ARRIVED: hold; follow if it moves; check if the camera stops seeing it -------
+        if self.state == "ARRIVED":
+            if fresh:
+                if rng > self.arrived_range + p.resume_distance:
                     self.farther_since = self.farther_since or now
                     if now - self.farther_since >= p.resume_time:
                         self._set("APPROACH", now, "ball moved away (%.2f m); following" % rng)
@@ -343,35 +368,18 @@ class BallSeeker:
                     self.farther_since = None
                     if abs(brg) > math.radians(12):
                         w = math.copysign(max(min(p.k_turn * abs(brg), 0.6), p.min_turn), brg)
-            if self.state == "APPROACH":
-                if rng <= p.target_distance + p.arrive_tolerance:
-                    w = self._arrive_if_facing(now, rng, brg)
-                else:
-                    v, w = self._approach_command(rng, brg, inp.scan_base)
-                    self._maybe_detour(now, pose, inp.scan_base, rng, brg)
+            elif now - self.ball_seen > p.arrived_patience:
+                self._start_check(now, "camera can't see the ball; checking it is still there")
 
-        # ---- ball not in sight ---------------------------------------------------------
-        elif self.state == "APPROACH":
-            if self.last_range < p.close_range and now - self.ball_seen < p.blind_time:
-                # The camera can't see the whole ball this close: finish on its remembered position.
-                if rng <= p.target_distance + p.arrive_tolerance:
-                    w = self._arrive_if_facing(now, rng, brg)
-                else:
-                    v, w = self._approach_command(rng, brg, inp.scan_base)
-            else:
-                self._set("LOST", now, "lost sight of the ball at %.2f m" % self.last_range)
-        elif self.state == "ARRIVED":
-            # Stay. Without the camera we can only tell the ball has gone if the LiDAR could see it.
-            if self.lidar_ever and inp.scan_base is not None and now - self.ball_seen > p.arrived_patience:
-                self._set("LOST", now, "the ball is no longer in front of us")
+        if self.state == "CHECK":
+            v, w = self._check(now, pose, inp.vel, scan, fresh, rng, brg)
 
         if self.state == "DETOUR":
             v, w, done = self.executor.step(pose, inp.vel, now)
-            if v > 0 and self._blocked_ahead(inp.scan_base):
+            if v > 0 and self._blocked_ahead(scan):
                 done = True
             if done:
                 v = w = 0.0
-                self.blocked_since = None
                 if fresh:
                     self._set("APPROACH", now, "around the obstacle")
                 else:
@@ -380,7 +388,7 @@ class BallSeeker:
         if self.state == "LOST" and not fresh:
             if now - self.state_since > p.lost_turn_time:
                 self.spin_dir = 1.0 if self.last_bearing >= 0 else -1.0
-                self._forget_ball()                      # a new search starts from scratch
+                self._forget_ball()
                 self._set("SEARCH_SPIN", now, "searching")
             elif self.ball is not None:
                 err = wrap_angle(math.atan2(self.ball[1] - pose[1], self.ball[0] - pose[0]) - pose[2])
@@ -390,7 +398,7 @@ class BallSeeker:
         if self.state == "SEARCH_SPIN" and not fresh:
             if self.spun >= 2.0 * math.pi + math.radians(20):
                 self.looked_from.append(np.array(pose[:2]))
-                choice = self._choose_wander(pose, inp.scan_base)
+                choice = self._choose_wander(pose, scan)
                 if choice is None:
                     self.out.events.append("boxed in: no open direction; spinning again")
                     self.spun = 0.0
@@ -405,56 +413,108 @@ class BallSeeker:
 
         if self.state == "SEARCH_MOVE" and not fresh:
             v, w, done = self.executor.step(pose, inp.vel, now)
-            if v > 0 and self._blocked_ahead(inp.scan_base):
+            if v > 0 and self._blocked_ahead(scan):
                 self.out.events.append("obstacle ahead; ending this move")
                 done = True
             if done:
                 v = w = 0.0
                 self._set("SEARCH_SPIN", now, "looking around")
 
+        if v > 0.0:                                   # the bumper: never drive into anything the LiDAR sees
+            gap = self._ahead_gap(scan)
+            if gap is not None:
+                v = min(v, max(0.0, p.brake_gain * (gap - p.obstacle_stop)))
         self.out.v, self.out.w, self.out.state = v, w, self.state
         return self.out
 
-    def _forget_ball(self):
-        """Drop the remembered ball so a stale position can't be "found" again by the LiDAR."""
-        self.ball = None
-        self.ball_seen = self.camera_seen = self.lidar_seen = -math.inf
-        self.lidar_ever = False
-        self.recent = []
-
+    # ------------------------------------------------------------------ arriving
     def _arrive_if_facing(self, now, rng, brg):
-        """Close enough: arrive if the ball is in front of us, else turn to face it first."""
+        """Close enough: arrive if the camera saw the ball in front of us just now, else turn to face it."""
         p = self.p
-        if abs(brg) <= math.radians(p.arrive_facing_deg):
+        if abs(brg) <= math.radians(p.arrive_facing_deg) and now - self.ball_seen <= p.arrive_fresh:
             self._arrive(now, rng)
             return 0.0
+        if abs(brg) <= math.radians(p.arrive_facing_deg):
+            return 0.0                                  # wait for the next camera frame
         return math.copysign(max(min(p.k_turn * abs(brg), p.approach_w_max), p.min_turn), brg)
 
-    def _arrive(self, now, rng):
+    def _arrive(self, now, rng, how="stopped"):
         self.farther_since = None
-        self.out.arrived = True
-        gap = rng - self.p.ball_radius - self.p.robot_radius
-        self._set("ARRIVED", now, "REACHED THE BALL: stopped about %.0f cm in front of it" % (100 * max(gap, 0.0)))
+        self.arrived_range = rng
+        gap = 100 * max(rng - self.p.ball_radius - self.p.robot_radius, 0.0)
+        if self.beeped_at is None or np.hypot(*(self.ball - self.beeped_at)) > 0.3:
+            self.out.arrived = True                     # a new arrival: announce it (beep)
+            self.beeped_at = np.array(self.ball)
+            self._set("ARRIVED", now, "REACHED THE BALL: %s about %.0f cm in front of it" % (how, gap))
+        else:
+            self._set("ARRIVED", now, "still at the ball (about %.0f cm in front of it)" % gap)
 
-    def _maybe_detour(self, now, pose, scan, rng, brg):
-        """Stuck behind something that is not the ball for a while: sidestep toward the open side."""
+    def _start_check(self, now, why):
+        self.check_phase, self.check_since = "wait", now
+        self._set("CHECK", now, why)
+
+    def _check(self, now, pose, vel, scan, fresh, rng, brg):
+        """Stop and look; if the camera still sees nothing, back up a little (the ball may be too
+        close to fit in the view) and look again. Arrive only if the camera sees the ball close."""
         p = self.p
-        ahead = self._ahead_points(scan, exclude=(brg, rng))
-        in_way = (ahead is not None and len(ahead) and abs(brg) <= math.radians(p.align_angle_deg) and
-                  float(ahead[:, 0].min()) - p.robot_radius < p.detour_trigger and
-                  float(ahead[:, 0].min()) < rng - p.ball_radius)          # nearer than the ball itself
-        if not in_way:
+        if fresh:
+            if rng <= p.target_distance + p.check_accept and abs(brg) <= math.radians(p.blind_angle_deg) \
+                    and now - self.ball_seen <= p.arrive_fresh:
+                self._arrive(now, rng)
+            elif rng > p.target_distance + p.check_accept:
+                self._set("APPROACH", now, "ball at %.2f m; going closer" % rng)
+            else:
+                return 0.0, math.copysign(max(min(p.k_turn * abs(brg), p.approach_w_max), p.min_turn), brg)
+            return 0.0, 0.0
+        if self.check_phase == "wait" and now - self.check_since > p.check_wait:
+            back = self._free_distance(scan, math.pi)
+            if back is not None and back < p.check_backup + 0.1:
+                self.check_phase, self.check_since = "look", now     # no room behind: just look
+            else:
+                self.executor = motion.PlanExecutor([motion.Drive(-p.check_backup)], self.model, self.gains,
+                                                    "check")
+                self.check_phase, self.check_since = "back", now
+                self.out.events.append("backing up %.0f cm to see the whole ball" % (100 * p.check_backup))
+        if self.check_phase == "back":
+            v, w, done = self.executor.step(pose, vel, now)
+            if done or now - self.check_since > 3.0:
+                self.check_phase, self.check_since = "look", now
+                return 0.0, 0.0
+            return v, w
+        if self.check_phase == "look" and now - self.check_since > p.check_look:
+            self._set("LOST", now, "the camera can't find the ball here")
+        return 0.0, 0.0
+
+    # ------------------------------------------------------------------ approaching
+    def _watch_the_way(self, now, scan, rng, brg):
+        """Something ahead: an obstacle to go around, or (bumper stopped us) the ball itself?"""
+        p = self.p
+        ahead = self._ahead_points(scan)
+        if ahead is None or not len(ahead) or abs(brg) > math.radians(p.align_angle_deg):
+            self.blocked_since = None
+            return
+        gap = ahead[:, 0] - p.robot_radius
+        other_close = (~self._could_be_ball(ahead, rng, brg)) & (gap < p.detour_trigger)
+        blocked = float(gap.min()) < p.obstacle_stop
+        if not other_close.any() and not blocked:
             self.blocked_since = None
             return
         self.blocked_since = self.blocked_since or now
         if now - self.blocked_since < p.blocked_time:
             return
-        # Sidestep: same side as last time if still possible, else the more open side; wider if needed.
+        if not other_close.any() and self._bumper_at_ball(now, ahead[int(np.argmin(gap))], rng, brg):
+            self._arrive(now, rng, "the bumper stopped it")
+            return
+        self._start_detour(now, scan, rng, brg)
+
+    def _start_detour(self, now, scan, rng, brg):
+        """Sidestep toward the open side: same side as last time if still possible; wider if needed."""
+        p = self.p
         sides = ([self.detour_side] if self.detour_side else []) + [1.0, -1.0]
         options = []
         for deg in (60.0, 90.0, 120.0):
             a = math.radians(deg)
-            free = {sd: self._free_distance(scan, sd * a, exclude=(brg, rng)) for sd in (1.0, -1.0)}
+            free = {sd: self._free_distance(scan, sd * a) for sd in (1.0, -1.0)}
             order = sorted(dict.fromkeys(sides), key=lambda sd: (sd != self.detour_side, -free[sd]))
             for sd in order:
                 if free[sd] - 0.15 >= 0.2:
@@ -485,7 +545,7 @@ class BallSeeker:
         frac = (rng - p.target_distance) / p.slow_zone
         v = p.approach_speed * max(p.min_approach_fraction, min(1.0, frac)) * math.cos(brg)
         v = min(v, max(rng - p.target_distance, 0.0) / 0.5)              # never overshoot the target
-        if self._blocked_ahead(scan, exclude=(brg, rng)):
-            self.out.events.append("something other than the ball is in the way; waiting")
+        if self._blocked_ahead(scan):
+            self.out.events.append("something close ahead; stopped")
             v = 0.0
         return v, w

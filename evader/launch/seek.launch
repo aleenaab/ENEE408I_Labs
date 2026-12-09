@@ -16,7 +16,7 @@
   <arg name="bringup" default="false" doc="also start turtlebot3_robot.launch (motors, LiDAR)"/>
   <arg name="start_enabled" default="true" doc="false = start paused"/>
   <arg name="start_delay" default="3.0" doc="s before the robot starts moving"/>
-  <arg name="use_scan" default="true" doc="LiDAR for obstacle avoidance and the final distance"/>
+  <arg name="use_scan" default="true" doc="LiDAR as a bumper only (stops before obstacles); the ball comes from the camera alone"/>
   <arg name="beep" default="true" doc="beep on arrival (the motor board pauses ~2.5 s while it plays)"/>
   <arg name="scan_tf" default="true"/>
   <arg name="v4l2_controls" default="exposure_auto_priority=0"/>
