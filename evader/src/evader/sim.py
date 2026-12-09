@@ -288,7 +288,16 @@ class SeekerResult:
 class SeekerSim:
     """Robot + front camera (+ LiDAR) + one ball, driven by evader.seeker.BallSeeker."""
 
-    def __init__(self, seeker, config=None, ball_xy=(2.0, 0.0), start_pose=(0.0, 0.0, 0.0), use_scan=True):
+    def __init__(self, seeker, config=None, ball_xy=(2.0, 0.0), start_pose=(0.0, 0.0, 0.0), use_scan=True,
+                 camera_min_range=0.3, range_bias=1.0, ball_in_scan=True, false_far_rate=0.0):
+        """Real-camera troubles (seen on the robot, 2026-12-09) can be switched on:
+        camera_min_range: closer than this the camera loses the ball (fills / leaves the frame)
+        range_bias:       camera distance off by this factor (uncalibrated camera / mount)
+        ball_in_scan:     False = the LiDAR cannot see the ball (ball lower than its scan plane)
+        false_far_rate:   chance per frame of a bogus far detection in the ball's direction
+        """
+        self.camera_min_range, self.range_bias = camera_min_range, range_bias
+        self.ball_in_scan, self.false_far_rate = ball_in_scan, false_far_rate
         self.world = SimWorld(config or SimConfig(camera_yaws=[0.0], lidar_ball=False))
         self.c = self.world.c
         self.world.robot = motion.RobotSim(seeker.model, start_pose)
@@ -332,16 +341,19 @@ class SeekerSim:
             if k % 4 == 0:                                         # camera, 15 fps
                 bearing = math.atan2(rel[1], rel[0]) - self.robot.yaw
                 seen = any(abs(wrap_angle(bearing - cy)) < half for cy in yaws)
-                if seen and 0.3 < dist < c.camera_range:           # closer: ball fills the frame
+                if seen and self.camera_min_range < dist < c.camera_range:
                     u = rel / dist
                     n = np.array([-u[1], u[0]])
-                    noisy = self.ball.p + self.rng.normal(0, c.camera_rel_noise * dist) * u + \
+                    robot_xy = np.array([self.robot.x, self.robot.y])
+                    noisy = robot_xy + rel * self.range_bias + self.rng.normal(0, c.camera_rel_noise * dist) * u + \
                         self.rng.normal(0, c.camera_tan_noise) * n
+                    if self.false_far_rate and self.rng.random() < self.false_far_rate:
+                        noisy = robot_xy + u * self.rng.uniform(2.5, 5.0)     # same direction, far away
                     r_odom = noisy - np.array([self.robot.x, self.robot.y])
                     cy_, sy_ = math.cos(self.robot.yaw), math.sin(self.robot.yaw)
                     detections.append((cy_ * r_odom[0] + sy_ * r_odom[1], -sy_ * r_odom[0] + cy_ * r_odom[1]))
             if self.use_scan and k % 6 == 0:                       # LiDAR, 10 Hz
-                scan_pts = self.world.scan([self.ball], t)
+                scan_pts = self.world.scan([self.ball] if self.ball_in_scan else [], t)
             if k % 3 == 0:                                         # seeker, 20 Hz
                 inp = seeker_inputs(t, (self.robot.x, self.robot.y, self.robot.yaw), (self.robot.v, self.robot.w),
                                     scan_pts if self.use_scan else None, detections, enabled)

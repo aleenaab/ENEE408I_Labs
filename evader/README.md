@@ -132,7 +132,14 @@ A separate behaviour in the same package (`launch/seek.launch`, `scripts/ball_se
 2. **Confirm:** it believes a detection only after the same spot is seen 3 times within 0.6 s, so stray red specks don't send it off.
 3. **Approach:** it turns to face the ball, drives toward it and slows down near it. Up close it uses the LiDAR for the exact distance. It **stops about 15 cm in front of the ball** (`seeker/target_distance` = 0.32 m centre to centre), facing it.
 4. **Obstacles:** if something other than the ball is in the way, it sidesteps toward the open side and looks for the ball again. It never drives into anything the LiDAR sees.
-5. **Lost / moved:** if the ball moves away, it follows. If it loses sight of the ball, it turns toward where the ball was last seen, then searches again.
+5. **Lost / moved:** if the ball moves away (for more than 1 s), it follows. If it loses sight of the ball far away, it turns toward where the ball was last seen, then searches again.
+6. **Arrival:** it **beeps** (the TurtleBot's built-in buzzer), logs `*** REACHED THE BALL: N cm in front of it ***`, sets `/seeker/arrived` to true, and stays there.
+
+**Robust to an uncalibrated camera** (fixed after the first robot run on 2026-12-09, where it reached the ball and then drove off):
+- Anything the LiDAR sees **in the ball's direction**, at roughly the camera's distance, is treated as the ball and used as the exact distance. A wrong camera distance can no longer make the ball look like an obstacle to detour around.
+- Up close, where the camera can't see the whole ball, it finishes on the ball's remembered position, using the LiDAR when it can see the ball.
+- It ignores other red blobs while it's chasing a ball.
+- Once it arrives, it only leaves if the ball really moved (for 1 s) or the LiDAR shows it gone.
 
 **Run it** (window 1: `roscore`, window 2: `roslaunch turtlebot3_bringup turtlebot3_robot.launch`):
 ```bash
@@ -144,6 +151,8 @@ rostopic pub -1 /seeker/enable std_msgs/Bool false     # pause (true = resume)
 rostopic echo /seeker/state                            # SEARCH_SPIN, SEARCH_MOVE, APPROACH, DETOUR, ARRIVED, LOST
 rostopic echo /seeker/ball                             # where it thinks the ball is (robot frame)
 ```
+If it stops noticeably short of the ball, the camera is misjudging distance and the LiDAR can't see the ball. Calibrate the camera (bring-up steps 2 and 5), or lower `seeker/target_distance`.
+
 Ctrl+C always stops it. The launch defaults match the front camera as mounted on 2026-12-08 (on its side, turned ~8° left, tilted ~8° down). If you remount it upright and facing straight ahead, add `front_roll:=0 front_yaw:=0 front_pitch:=0.1`. `start_enabled:=false` starts it paused. `use_scan:=false` runs without the LiDAR, which means no obstacle avoidance.
 
 **Simulation** (`test/test_seeker.py`, 10 noise seeds per case): it reached the ball and stopped facing it 10/10 times for each of these:

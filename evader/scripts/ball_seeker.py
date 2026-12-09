@@ -5,7 +5,9 @@ Logic: src/evader/seeker.py (tested in test/test_seeker.py). This node only move
 
 Subscribes:  /evade/cam_det (ball detections from the front camera's ball_detector, robot frame),
              /odom, /scan (optional, for obstacles and the exact final distance), /seeker/enable
-Publishes:   /cmd_vel, /seeker/state (std_msgs/String, latched), /seeker/ball (PointStamped, robot frame)
+Publishes:   /cmd_vel, /seeker/state (std_msgs/String, latched), /seeker/ball (PointStamped, robot frame),
+             /seeker/arrived (std_msgs/Bool, latched: true while it is at the ball),
+             /sound (turtlebot3_msgs/Sound): the robot beeps when it reaches the ball
 
 Pause:   rostopic pub -1 /seeker/enable std_msgs/Bool false      (resume: ... true)
 Ctrl+C always stops the robot.
@@ -24,6 +26,11 @@ from std_msgs.msg import Bool, String
 
 from evader import motion, seeker
 from evader.msg import BallDetection
+
+try:                                   # the TurtleBot3 motor board's buzzer
+    from turtlebot3_msgs.msg import Sound
+except ImportError:                    # not installed: no beep, everything else works
+    Sound = None
 
 
 def yaw_of(q):
@@ -61,6 +68,10 @@ class BallSeekerNode:
         self.cmd_pub = rospy.Publisher("/cmd_vel", Twist, queue_size=1)
         self.state_pub = rospy.Publisher("/seeker/state", String, queue_size=1, latch=True)
         self.ball_pub = rospy.Publisher("/seeker/ball", PointStamped, queue_size=1)
+        self.arrived_pub = rospy.Publisher("/seeker/arrived", Bool, queue_size=1, latch=True)
+        self.sound_pub = rospy.Publisher("/sound", Sound, queue_size=1) if Sound is not None else None
+        self.beep = bool(rospy.get_param("~beep", True))
+        self.arrived_pub.publish(Bool(False))
         rospy.Subscriber("/evade/cam_det", BallDetection, self.det_cb, queue_size=20)
         rospy.Subscriber("/odom", Odometry, self.odom_cb, queue_size=1)
         if self.use_scan:
@@ -149,7 +160,15 @@ class BallSeekerNode:
             rospy.loginfo("ball_seeker: %s", event)
         if out.state != self.last_state:
             self.state_pub.publish(String(out.state))
+            if (out.state == "ARRIVED") != (self.last_state == "ARRIVED"):
+                self.arrived_pub.publish(Bool(out.state == "ARRIVED"))
             self.last_state = out.state
+        if out.arrived:
+            rospy.logwarn("ball_seeker: *** REACHED THE BALL: %.0f cm in front of it. Holding here; "
+                          "it will follow if the ball moves. ***",
+                          100 * max(out.ball_range - self.seeker.p.ball_radius - self.seeker.p.robot_radius, 0.0))
+            if self.beep and self.sound_pub is not None:
+                self.sound_pub.publish(Sound(value=1))
         if math.isfinite(out.ball_range):
             msg = PointStamped()
             msg.header.stamp = rospy.Time.now()

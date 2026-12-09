@@ -16,10 +16,12 @@ from evader import seeker, sim  # noqa: E402
 ROOM = (-2.0, 3.5, -2.0, 2.0)
 
 
-def run(ball, room=ROOM, obstacles=(), duration=60.0, seed=1, use_scan=True, vel=None, params=None, start=(0, 0, 0)):
+def run(ball, room=ROOM, obstacles=(), duration=60.0, seed=1, use_scan=True, vel=None, params=None, start=(0, 0, 0),
+        **camera_faults):
     sk = seeker.BallSeeker(params)
     s = sim.SeekerSim(sk, sim.SimConfig(seed=seed, room=room, obstacles=list(obstacles), camera_yaws=[0.0],
-                                        lidar_ball=False), ball_xy=ball, use_scan=use_scan, start_pose=start)
+                                        lidar_ball=False), ball_xy=ball, use_scan=use_scan, start_pose=start,
+                      **camera_faults)
     return s.run(duration, ball_velocity_at=vel)
 
 
@@ -66,6 +68,54 @@ class SeekerSimTests(unittest.TestCase):
         self.assertFalse(r.found)
         self.assertLess(r.max_from_start, seeker.SeekerParams().area_radius + 0.5)
         self.assertGreater(r.min_wall_gap, 0.0)
+
+
+class RealRobotProblemsTests(unittest.TestCase):
+    """What went wrong on the robot on 2026-12-09: it reached the ball, then drove away."""
+
+    def assert_stays(self, r):
+        self.assertTrue(r.found, r.events[-12:])
+        self.assertEqual(r.final_state, "ARRIVED", r.states)
+        self.assertLess(r.final_distance, 0.5)
+        self.assertGreater(r.min_ball_gap, 0.03)
+        self.assertNotIn("DETOUR", r.states)          # never mistook the ball for an obstacle
+        self.assertNotIn("LOST", r.states)
+
+    def test_uncalibrated_camera_overestimates_distance(self):
+        self.assert_stays(run((1.8, 0.2), duration=45.0, range_bias=1.3))
+
+    def test_uncalibrated_camera_underestimates_distance(self):
+        self.assert_stays(run((1.8, 0.2), duration=45.0, range_bias=0.75))
+
+    def test_camera_cannot_see_the_ball_up_close(self):
+        self.assert_stays(run((1.8, 0.2), duration=45.0, camera_min_range=0.7))
+
+    def test_neither_camera_nor_lidar_sees_it_up_close(self):
+        self.assert_stays(run((1.8, 0.2), duration=45.0, camera_min_range=0.7, ball_in_scan=False))
+
+    def test_bogus_far_detections_do_not_pull_it_away(self):
+        self.assert_stays(run((1.8, 0.2), duration=45.0, false_far_rate=0.1))
+
+    def test_all_problems_together_and_it_stays_for_a_while(self):
+        r = run((1.8, 0.2), duration=70.0, range_bias=1.3, camera_min_range=0.7, false_far_rate=0.1)
+        self.assert_stays(r)
+        self.assertLess(r.time_to_arrive, 30.0)        # then held its spot for 40+ s
+
+    def test_announces_arrival_once(self):
+        sk = seeker.BallSeeker()
+        s = sim.SeekerSim(sk, sim.SimConfig(seed=3, room=ROOM, camera_yaws=[0.0], lidar_ball=False), ball_xy=(1.5, 0.0))
+        arrivals = []
+        orig = sk.step
+
+        def spy(inp):
+            out = orig(inp)
+            if out.arrived:
+                arrivals.append(out.events)
+            return out
+        sk.step = spy
+        s.run(40.0)
+        self.assertEqual(len(arrivals), 1)
+        self.assertTrue(any("REACHED THE BALL" in e for e in arrivals[0]))
 
 
 class SeekerUnitTests(unittest.TestCase):
